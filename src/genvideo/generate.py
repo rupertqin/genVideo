@@ -8,12 +8,23 @@ import os
 import argparse
 import time
 
-from genvideo.utils.audio_utils import get_audio_duration_ffmpeg, get_audio_pauses
+from genvideo.utils.audio_utils import (
+    get_audio_duration_ffmpeg,
+    get_audio_pauses,
+    get_audio_silences,
+)
 from genvideo.utils.media_utils import (
     get_media_paths,
     find_audio_in,
     ensure_parent_dir,
+    filter_unreadable_images,
     MediaType,
+)
+from genvideo.utils.script_utils import (
+    find_script_path,
+    paragraph_switch_points,
+    parse_paragraphs,
+    read_text,
 )
 from genvideo.utils.slideshow_utils import SlideshowController
 from genvideo.utils.video_utils import resize_and_position_video
@@ -31,6 +42,7 @@ from genvideo.config import (
     parse_video_size,
     print_available_sizes,
     load_config,
+    merge_config,
     parse_duration,
     subtitle_options,
     DEFAULT_CONFIG,
@@ -55,6 +67,19 @@ LEGACY_MEDIA_DIRS = ("media", "images")
 LEGACY_AUDIO_DIRS = (".", "media")
 
 
+def _filter_by_min_interval(points, min_interval):
+    """过滤掉与上一个切换点间隔不足 min_interval 的点"""
+    if min_interval <= 0 or not points:
+        return list(points)
+    kept = []
+    last = 0.0
+    for point in points:
+        if point - last >= min_interval:
+            kept.append(point)
+            last = point
+    return kept
+
+
 def create_slideshow(media_items, audio_path, output_path,
                      transition_duration=1,
                      stage_size=(1280, 720), fps=30, audio_duration=0,
@@ -63,7 +88,10 @@ def create_slideshow(media_items, audio_path, output_path,
                      encoder=DEFAULT_VIDEO["encoder"], preset=DEFAULT_PRESET,
                      bitrate=DEFAULT_VIDEO["bitrate"],
                      layout_name="fullscreen", layout_options=None,
-                     backend="frame", uniform_interval=5.0):
+                     backend="frame",
+                     switch_mode="paragraph", script_text=None, min_switch_chars=0,
+                     script_srt_path=None,
+                     min_pause=0.70, noise_threshold=-35.0, min_interval=5.0):
     """
     创建新版 MoviePy 的混合媒体轮播视频
 
@@ -82,6 +110,13 @@ def create_slideshow(media_items, audio_path, output_path,
         random_animation (bool): 是否为每张图片随机选择动画效果
         backend (str): 渲染后端。"frame"=MoviePy 逐帧（默认，支持视频/动画）；
             "ffmpeg"=纯 ffmpeg 滤镜链（仅图片轮播，缩放/字幕/转场下推到 ffmpeg，更快）
+        switch_mode (str): 切图机制。"paragraph"=按原文稿段落末尾（默认）；"silence"=按音频静音段
+        script_text (str): 原文稿全文（paragraph 模式必填）
+        min_switch_chars (int): 段落字数阈值，字数 > 该值的段落才在末尾切图
+        script_srt_path (str): 用于定位段落结束时间的字幕文件；None 时用 subtitle_path
+        min_pause (float): 停顿时长下限（秒）。silence 模式据此找停顿；paragraph 模式要求段末落在这么长的停顿上
+        noise_threshold (float): 判静音的阈值（dB），两种模式的静音检测都用它
+        min_interval (float): 相邻切换点的最小间隔（秒），两种模式都生效
 
     内部实现适配 v2.x API
     """
@@ -105,23 +140,52 @@ def create_slideshow(media_items, audio_path, output_path,
     print(f"成片时长: {audio_duration} 秒"
           + ("（已按时长配置截断）" if duration_limit is not None else "（完整音频）"))
 
-    pause_points = get_audio_pauses(audio_path, min_pause=0.70, noise_threshold=-35, min_interval=5.0)
-    # 截断时长时，只保留时长范围内的停顿点，否则会出现超出片尾的分段
-    pause_points = [point for point in pause_points if 0 < point < audio_duration]
-    print(f"检测到停顿点（间隔 >= 5秒）: {pause_points}")
+    # 切图时机：两种机制，由 switch_mode 选择
+    subtitle_cues = None
+    switch_points = []
+    if switch_mode == "silence":
+        switch_points = get_audio_pauses(
+            audio_path,
+            min_pause=min_pause,
+            noise_threshold=noise_threshold,
+            min_interval=min_interval,
+        )
+        # 截断时长时，只保留时长范围内的切换点，否则会出现超出片尾的分段
+        switch_points = [point for point in switch_points if 0 < point < audio_duration]
+        print(f"按音频静音切图（停顿时长 >= {min_pause}秒, 间隔 >= {min_interval}秒）")
+        print(f"切换时间点: {[round(point, 2) for point in switch_points]}")
+    elif script_text:
+        cue_path = script_srt_path or subtitle_path
+        subtitle_cues = load_subtitles(cue_path) if cue_path else []
+        paragraphs = parse_paragraphs(script_text)
+        # 段末须落在 >= min_pause 的停顿上，所以这里同样要检测音频静音区间
+        silences = (
+            get_audio_silences(audio_path, min_pause=min_pause, noise_threshold=noise_threshold)
+            if min_pause > 0
+            else []
+        )
+        switch_points = paragraph_switch_points(
+            paragraphs,
+            subtitle_cues,
+            min_switch_chars,
+            silences=silences,
+            min_pause=min_pause,
+        )
+        switch_points = _filter_by_min_interval(switch_points, min_interval)
+        # 截断时长时，只保留时长范围内的切换点，否则会出现超出片尾的分段
+        switch_points = [point for point in switch_points if 0 < point < audio_duration]
+        print(
+            f"按原文稿切图（段落 {len(paragraphs)} 个，段落字数 > {min_switch_chars}，"
+            f"段末停顿 >= {min_pause}秒，间隔 >= {min_interval}秒）"
+        )
+        print(f"切换时间点: {[round(point, 2) for point in switch_points]}")
+    else:
+        raise ValueError("switch_mode='paragraph' 需要提供原文稿（script_text）")
 
     n_media = len(media_items)
 
-    # 无停顿点时按固定间隔均匀分段，避免整片只轮播一张图
-    if not pause_points and n_media > 0 and audio_duration > 0:
-        interval = max(0.5, float(uniform_interval))
-        n_segments = min(n_media, max(1, int(round(audio_duration / interval))))
-        if n_segments > 1:
-            pause_points = [audio_duration * (i + 1) / n_segments for i in range(n_segments - 1)]
-            print(f"未检测到停顿点，按 {interval} 秒间隔均匀分段为 {n_segments} 段")
-
-    print(f"检测到停顿点数量: {len(pause_points)}")
-    change_points = [0.0] + pause_points + [audio_duration]
+    print(f"切换点数量: {len(switch_points)}")
+    change_points = [0.0] + switch_points + [audio_duration]
     controller = SlideshowController(media_items, change_points)
     print("轮播切换顺序:")
     for i in range(len(change_points) - 1):
@@ -223,7 +287,7 @@ def create_slideshow(media_items, audio_path, output_path,
     final_video = final_video.subclipped(0, clip_end)
 
     if subtitle_path:
-        cues = load_subtitles(subtitle_path)
+        cues = subtitle_cues if subtitle_cues is not None else load_subtitles(subtitle_path)
         shown = filter_cues(cues, getattr(final_video, "duration", None))
         if shown:
             final_video = burn_subtitles(final_video, shown, **(subtitle_options or {}))
@@ -392,6 +456,16 @@ def main(argv=None):
             media_items = sorted(media_items + videos, key=lambda item: item.name)
             print(f"从 {VIDEO_DIR} 加载了 {len([m for m in videos if m.is_video])} 个视频")
 
+    # ---- 剔除损坏/未下载完的图片，避免 ImageClip 解码时抛 InvalidDataError 中断渲染 ----
+    media_items, bad_images = filter_unreadable_images(media_items)
+    if bad_images:
+        print(f"警告: 跳过 {len(bad_images)} 个无法解码的图片文件（可能未下载完整）:")
+        for path in bad_images:
+            print(f"  - {path}")
+        if not media_items:
+            print("错误: 所有图片都无法解码，请重新获取素材或从目录中移除这些文件。")
+            raise SystemExit(1)
+
     # ---- 音频：可以是文件，也可以是存放音频的目录；未显式指定时按 config.yaml 查找 ----
     AUDIO_SETTING = args.audio or media_cfg["audio"]
     AUDIO_PATH = find_audio_in(AUDIO_SETTING)
@@ -405,12 +479,47 @@ def main(argv=None):
                 break
     if not AUDIO_PATH:
         print(f"错误: 未找到音频文件（查找位置: `{AUDIO_SETTING}`）。")
-        print(f"      请把 audio.wav / audio.mp3 放入该目录，或用 --audio 指定。")
+        print(f"      请先运行 scripts/cp-audio.sh 从 CosyVoice 同步，或用 --audio 指定。")
         raise SystemExit(1)
+
+    # 切图机制：video.switch.mode = paragraph（原文稿段落）| silence（音频静音）
+    switch_user = {k: v for k, v in (video_cfg.get("switch") or {}).items() if v is not None}
+    SWITCH_CFG = merge_config(DEFAULT_VIDEO["switch"], switch_user)
+    SWITCH_MODE = str(SWITCH_CFG.get("mode") or "paragraph").lower()
+    if SWITCH_MODE not in ("paragraph", "silence"):
+        print(f"错误: 未知切图机制 `{SWITCH_MODE}`（可用: paragraph, silence）")
+        raise SystemExit(1)
+    SWITCH_OPTIONS = {
+        "min_switch_chars": int(SWITCH_CFG["min_chars"]),
+        "min_pause": float(SWITCH_CFG["min_pause"]),
+        "noise_threshold": float(SWITCH_CFG["noise_threshold"]),
+        "min_interval": float(SWITCH_CFG["min_interval"]),
+    }
+
+    SCRIPT_TEXT = None
+    SWITCH_SRT = None
+    if SWITCH_MODE == "paragraph":
+        # 原文稿：与音频同名的 .txt（scripts/cp-audio.sh 会一起同步过来）
+        SCRIPT_PATH = find_script_path(AUDIO_PATH)
+        SCRIPT_TEXT = read_text(SCRIPT_PATH) if SCRIPT_PATH else None
+        if not SCRIPT_TEXT:
+            print("错误: 未找到原文稿（切图机制为 paragraph）。")
+            print("      请先运行 scripts/cp-audio.sh（会同步 <音频名>.txt），"
+                  "或在 config.yaml 把 video.switch.mode 改成 silence。")
+            raise SystemExit(1)
+        print(f"原文稿: {SCRIPT_PATH}")
+
+        # 切图用字幕：即使关闭字幕烧录，也需要它把段末定位到时间轴
+        SWITCH_SRT = args.subtitles or find_subtitle_path(AUDIO_PATH)
+        if not SWITCH_SRT or not os.path.exists(SWITCH_SRT):
+            print("错误: 未找到字幕文件（srt），无法把原文稿段末对应到音频时间。")
+            print("      请先运行 scripts/cp-audio.sh（会同步 <音频名>.srt），"
+                  "或用 --subtitles 指定。")
+            raise SystemExit(1)
 
     SUBTITLE_PATH = None
     if args.subtitles_enabled:
-        SUBTITLE_PATH = args.subtitles or find_subtitle_path(AUDIO_PATH)
+        SUBTITLE_PATH = SWITCH_SRT or args.subtitles or find_subtitle_path(AUDIO_PATH)
         if SUBTITLE_PATH and not os.path.exists(SUBTITLE_PATH):
             print(f"错误: 字幕文件不存在: {SUBTITLE_PATH}")
             raise SystemExit(1)
@@ -485,6 +594,15 @@ def main(argv=None):
     print(f"  编码器: {ENCODER}" + (f" (preset={args.preset})" if ENCODER == 'libx264' else ''))
     print(f"  码率: {args.bitrate}")
     print(f"  渲染后端: {args.backend}")
+    if SWITCH_MODE == "silence":
+        print("  切换时机: 音频静音（停顿处切）")
+    else:
+        print(f"  切换时机: 原文稿段落末尾（段落字数 > {SWITCH_OPTIONS['min_switch_chars']} 才切）")
+    print(
+        f"  停顿/间隔: 停顿时长 >= {SWITCH_OPTIONS['min_pause']}s "
+        f"静音阈值 {SWITCH_OPTIONS['noise_threshold']}dB "
+        f"相邻间隔 >= {SWITCH_OPTIONS['min_interval']}s"
+    )
     print("=" * 60)
 
     start_time = time.time()
@@ -507,6 +625,10 @@ def main(argv=None):
         preset=args.preset,
         bitrate=args.bitrate,
         backend=args.backend,
+        switch_mode=SWITCH_MODE,
+        script_text=SCRIPT_TEXT,
+        script_srt_path=SWITCH_SRT,
+        **SWITCH_OPTIONS,
     )
 
     end_time = time.time()

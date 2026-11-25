@@ -9,7 +9,7 @@ genVideo 是一个基于 MoviePy 和 PyAV 的智能图片/视频混合轮播视�
 
 ## ✨ 主要功能
 
-- 🎬 **智能轮播**: 自动检测音频停顿点，智能分配媒体展示时间
+- 🎬 **智能轮播**: 按原文稿段落末尾切图（段落字数超过阈值才切），自动分配媒体展示时间
 - 🖼️ **视频支持**: 支持图片和视频混合轮播，视频自动循环播放
 - 💬 **字幕烧录**: 基于 PyAV 解析 SRT 字幕并叠加到画面（硬字幕）
 - 🎵 **音频同步**: 完美匹配视频与音频时长，确保音画同步
@@ -74,20 +74,24 @@ media:
 兼容旧目录：默认的 `assets/images`、`assets/audio` 不存在时，会依次回退到
 `media/`、`images/`（图片）和项目根目录（音频），并打印提示告诉你用了哪个、怎么迁移。
 
-#### 从 CosyVoice 同步音频
+#### 从 CosyVoice 同步音频 / 字幕 / 原文稿
 
-若音频由 CosyVoice 生成，可用脚本一键拷贝到 `assets/audio/`（源目录读取 `.env` 的 `COSYVOICE_OUTPUT`）：
+`src/` 只读取项目内 `assets/` 下的素材，项目外的东西一律由 `scripts/` 拷进来。
+若音频由 CosyVoice 生成，先跑同步脚本（源配置读取 `.env` 的 `COSYVOICE_CONFIG`，
+默认 `/Volumes/T9/code/CosyVoice/gen_config.yaml`）：
 
 ```bash
 # 按 .env 配置同步
 sh scripts/cp-audio.sh
 
-# 或临时指定源目录
-COSYVOICE_OUTPUT=/path/to/output sh scripts/cp-audio.sh
+# 或临时指定 CosyVoice 配置
+COSYVOICE_CONFIG=/path/to/gen_config.yaml sh scripts/cp-audio.sh
 ```
 
-脚本会先校验 `audio.wav` 存在再拷贝（避免半套资源），并顺带同步 `audio.srt`（若存在，
-字幕会被自动识别，无需额外配置）。
+脚本从 `gen_config.yaml` 读取 `out`（音频）、`srt`（字幕）、`text_file`（原文稿），
+按配置文件所在目录解析相对路径，分别同步为 `assets/audio/audio.<源格式>`、`audio.srt`、
+`audio.txt`；缺少 `srt` / `text_file` 时只提示跳过，不影响音频同步。
+把 `config.yaml` 的 `media.audio` 指向同步过来的音频即可（默认 `assets/audio/audio.m4a`）。
 
 ### 3. 生成视频
 
@@ -111,8 +115,10 @@ python -m genvideo --list-sizes
 
 #### 1. 准备素材
 
-将图片放入 `assets/images/`，音频放入 `assets/audio/`（命名为 `audio.wav` 或 `audio.mp3`），
-两个目录都可以在 `config.yaml` 的 `media` 区块里修改。
+将图片放入 `assets/images/`，两个目录都可以在 `config.yaml` 的 `media` 区块里修改。
+
+音频、字幕、原文稿都放在 `assets/audio/`，按同名配对（`audio.m4a` → `audio.srt` / `audio.txt`），
+用 `scripts/cp-audio.sh` 从 CosyVoice 同步过来。`src/` 不读取项目外的任何文件。
 
 支持的媒体格式：
 
@@ -142,8 +148,11 @@ python -m genvideo
 程序会自动：
 
 - 扫描 `images/` 目录中的图片
-- 查找音频文件（优先 `audio.wav`，其次 `audio.mp3`）
-- 分析音频时长和停顿点
+- 按 `media.audio` 读音频，并按同名配对读取字幕（`.srt`）与原文稿（`.txt`）
+- 按 `video.switch.mode` 决定切图时机：
+  - `paragraph`（默认）：切分原文稿段落，把每段末尾（段落字数 > `video.switch.min_chars`）对应到音频时间点
+  - `silence`：检测音频静音段，在停顿处切图
+- 两种模式共用 `min_pause`（停顿时长下限）、`noise_threshold`（判静音阈值）、`min_interval`（相邻切换点最小间隔）
 - 生成轮播视频 `generated.mp4`
 
 ### 高级配置
@@ -450,12 +459,18 @@ video:
   animation: false       # 图片是否加随机缩放/平移动画
   backend: frame         # frame（MoviePy 逐帧）| ffmpeg（滤镜链，仅图片，更快）
   layout: fullscreen     # 画面布局组件：fullscreen | card | hero
+  switch:
+    mode: paragraph      # paragraph（原文稿段落末尾）| silence（音频静音段）
+    min_pause: 0.7       # 两种模式共用：停顿时长下限（秒）
+    noise_threshold: -35 # 两种模式共用：判静音的阈值（dB）
+    min_interval: 5.0    # 两种模式共用：相邻切换点的最小间隔（秒）
+    min_chars: 40        # paragraph 模式：段落字数 > 该值才在段末切图（只数文字与数字）
 
 media:
   images: assets/images            # 图片目录
   videos: null                     # 视频目录（可选）
   dir: null                        # 混合目录（图片+视频放一起）；设置后忽略上面两项
-  audio: assets/audio/audio.wav    # 音频完整路径（写目录则在该目录里找 audio.wav/audio.mp3）
+  audio: assets/audio/audio.m4a    # 音频完整路径（写目录则在该目录里找 audio.wav/audio.mp3）
   output: output/generated.mp4     # 输出文件（目录不存在会自动创建）
 
 subtitle:
@@ -579,10 +594,10 @@ genVideo/
 ├── pyproject.toml         # 项目元数据 / 依赖 / CLI 入口（genvideo 命令）
 ├── assets/               # 素材（默认位置，可在 config.yaml 改）
 │   ├── images/           # 图片
-│   └── audio/            # 音频 audio.wav + 同名字幕 audio.srt
+│   └── audio/            # 音频 audio.<格式> + 同名字幕 audio.srt + 原文稿 audio.txt
 ├── output/               # 生成结果（自动创建）
 ├── scripts/
-│   └── cp-audio.sh        # 从 CosyVoice 同步音频与字幕到 assets/audio/
+│   └── cp-audio.sh        # 从 CosyVoice 的 gen_config.yaml 同步 音频/字幕/原文稿 到 assets/audio/
 ├── src/                  # 源码（src 布局，标准 Python 库项目）
 │   └── genvideo/
 │       ├── __init__.py    # 包元数据与轻量公共 API
@@ -600,6 +615,7 @@ genVideo/
 │           ├── image_utils.py    # 图片处理工具（兼容旧版）
 │           ├── video_utils.py    # 视频处理工具
 │           ├── subtitle_utils.py # 字幕解析与渲染
+│           ├── script_utils.py   # CosyVoice 三件套 + 原文稿段落切图时机
 │           ├── layouts.py        # 画面布局组件（fullscreen / card / hero，可插拔）
 │           ├── slideshow_utils.py # 轮播控制器
 │           └── animation_utils.py # 动画效果工具

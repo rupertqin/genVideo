@@ -1,37 +1,64 @@
 #!/usr/bin/env sh
-# 拷贝 CosyVoice 产出的音频（与字幕）到 assets/audio/，作为生成视频前的素材预备步骤。
-# generate.py 默认从 config.yaml 的 media.audio 目录读取音频（默认 assets/audio）。
-# 源目录取 .env 里的 COSYVOICE_OUTPUT（也可用同名环境变量覆盖）。
+# 从 CosyVoice 的 gen_config.yaml 读取 音频 / 字幕 / 原文稿，同步到 assets/audio/。
+# 源配置取 COSYVOICE_CONFIG 环境变量，其次 .env，最后用默认路径。
+# 同步结果：audio.<源格式>、audio.srt、audio.txt
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SRC=${COSYVOICE_OUTPUT:-$(sed -n 's/^COSYVOICE_OUTPUT=//p' "$ROOT/.env" 2>/dev/null | head -1)}
 DEST="$ROOT/assets/audio"
+CONFIG=${COSYVOICE_CONFIG:-$(sed -n 's/^COSYVOICE_CONFIG=//p' "$ROOT/.env" 2>/dev/null | head -1)}
+CONFIG=${CONFIG:-/Volumes/T9/code/CosyVoice/gen_config.yaml}
 
-# 必需文件：generate.py 依赖的音频
-REQUIRED="audio.wav"
-# 可选文件：存在则一并同步（供后续字幕/校对使用）
-OPTIONAL="audio.srt"
+[ -f "$CONFIG" ] || { echo "找不到 CosyVoice 配置：$CONFIG（用 COSYVOICE_CONFIG 指定）" >&2; exit 1; }
 
-[ -n "$SRC" ] || { echo "未配置 COSYVOICE_OUTPUT（请在 .env 或环境变量中指定源目录）" >&2; exit 1; }
-[ -d "$SRC" ] || { echo "源目录不存在：$SRC" >&2; exit 1; }
+SRC_DIR=$(cd "$(dirname "$CONFIG")" && pwd)
 
-# 先校验齐全再拷贝，避免出现半套资源
-for f in $REQUIRED; do
-  [ -f "$SRC/$f" ] || { echo "缺少源文件：$SRC/$f" >&2; exit 1; }
-done
+# 取 yaml 中某个键的标量值（去掉行尾注释、首尾空白与引号）
+get_value() {
+  sed -n "s/^[[:space:]]*$1:[[:space:]]*\(.*\)$/\1/p" "$CONFIG" \
+    | head -1 | sed 's/[[:space:]]*#.*$//; s/[[:space:]]*$//; s/^"//; s/"$//'
+}
 
-synced=""
-for f in $REQUIRED; do
-  cp "$SRC/$f" "$DEST/$f"
-  synced="$synced $f"
-done
+# 配置里的相对路径以配置文件所在目录为基准
+resolve() {
+  case "$1" in
+    /*) printf '%s' "$1" ;;
+    *) printf '%s/%s' "$SRC_DIR" "$1" ;;
+  esac
+}
 
-for f in $OPTIONAL; do
-  if [ -f "$SRC/$f" ]; then
-    cp "$SRC/$f" "$DEST/$f"
-    synced="$synced $f"
+AUDIO=$(get_value out)
+SRT=$(get_value srt)
+SCRIPT=$(get_value text_file)
+
+[ -n "$AUDIO" ] || { echo "配置里缺少 out（音频路径）：$CONFIG" >&2; exit 1; }
+
+AUDIO_PATH=$(resolve "$AUDIO")
+[ -f "$AUDIO_PATH" ] || { echo "音频不存在：$AUDIO_PATH" >&2; exit 1; }
+
+mkdir -p "$DEST"
+EXT=${AUDIO_PATH##*.}
+cp "$AUDIO_PATH" "$DEST/audio.$EXT"
+synced="audio.$EXT"
+
+if [ -n "$SRT" ]; then
+  SRT_PATH=$(resolve "$SRT")
+  if [ -f "$SRT_PATH" ]; then
+    cp "$SRT_PATH" "$DEST/audio.srt"
+    synced="$synced audio.srt"
+  else
+    echo "提示: 字幕不存在，已跳过：$SRT_PATH" >&2
   fi
-done
+fi
+
+if [ -n "$SCRIPT" ]; then
+  SCRIPT_PATH=$(resolve "$SCRIPT")
+  if [ -f "$SCRIPT_PATH" ]; then
+    cp "$SCRIPT_PATH" "$DEST/audio.txt"
+    synced="$synced audio.txt"
+  else
+    echo "提示: 原文稿不存在，已跳过：$SCRIPT_PATH" >&2
+  fi
+fi
 
 echo "已同步：$synced -> $DEST"

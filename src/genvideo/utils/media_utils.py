@@ -79,6 +79,51 @@ def get_media_paths(dir_path):
     return media_items
 
 
+def is_readable_image(path: str) -> bool:
+    """
+    检查图片文件能否被正常解码
+
+    用于识别下载中断、全零占位、内容被截断等损坏文件。这类文件扩展名仍是
+    .jpg/.png，但 moviepy 读取时会抛 av.error.InvalidDataError 直接中断渲染。
+
+    参数:
+        path (str): 图片文件路径
+
+    返回:
+        bool: 能被 PIL 解码时返回 True，否则 False
+    """
+    try:
+        from PIL import Image
+
+        with Image.open(path) as img:
+            img.verify()
+        # verify() 之后图像对象不可再用，需重新打开实际解码像素数据
+        with Image.open(path) as img:
+            img.load()
+        return True
+    except Exception:
+        return False
+
+
+def filter_unreadable_images(media_items):
+    """
+    剔除无法解码的图片（视频不做校验）
+
+    参数:
+        media_items (list): MediaItem 列表
+
+    返回:
+        tuple: (保留的 MediaItem 列表, 被跳过文件的路径列表)
+    """
+    kept, skipped = [], []
+    for item in media_items:
+        if item.is_image and not is_readable_image(item.path):
+            skipped.append(item.path)
+        else:
+            kept.append(item)
+    return kept, skipped
+
+
 def get_image_paths(dir_path):
     """
     从指定目录获取图片文件路径列表（兼容旧接口）

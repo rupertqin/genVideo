@@ -33,22 +33,20 @@ def get_audio_duration_ffmpeg(audio_path):
         raise RuntimeError(f"无法获取音频时长（PyAV）：{e}")
 
 
-def get_audio_pauses(audio_path, min_pause=0.5, noise_threshold=-35, min_interval=5.0):
+def get_audio_silences(audio_path, min_pause=0.5, noise_threshold=-35.0):
     """
-    使用 PyAV 检测音频静音区间，返回停顿时间点集合。
+    使用 PyAV 检测音频静音区间，返回 (开始时间, 时长) 列表。
     只有停顿时长 >= min_pause 才计入。
-    过滤掉间隔小于 min_interval 的停顿点。
 
     参数:
         audio_path (str): 音频文件路径
         min_pause (float): 最小停顿时长（秒）
         noise_threshold (float): 噪音阈值（dB），默认 -35dB
-        min_interval (float): 停顿点之间的最小间隔（秒），默认 5.0
 
     返回:
-        list: 停顿开始时间点列表（单位：秒），已过滤间隔过小的点
+        list[tuple[float, float]]: [(静音开始时间, 静音时长)]，单位：秒
     """
-    pauses = []
+    silences = []
 
     try:
         with av.open(audio_path) as container:
@@ -106,20 +104,42 @@ def get_audio_pauses(audio_path, min_pause=0.5, noise_threshold=-35, min_interva
                         if silence_start is not None:
                             silence_duration = current_time - silence_start
                             if silence_duration >= min_pause:
-                                pauses.append(silence_start)
+                                silences.append((silence_start, silence_duration))
                             silence_start = None
 
             # 处理结尾的静音
             if silence_start is not None:
                 silence_duration = (current_time + frame_duration) - silence_start
                 if silence_duration >= min_pause:
-                    pauses.append(silence_start)
+                    silences.append((silence_start, silence_duration))
 
     except Exception as e:
         print(f"警告：检测音频停顿时出错（PyAV）：{e}")
         import traceback
         traceback.print_exc()
         return []
+
+    return silences
+
+
+def get_audio_pauses(audio_path, min_pause=0.5, noise_threshold=-35.0, min_interval=5.0):
+    """
+    使用 PyAV 检测音频静音区间，返回停顿时间点集合。
+    只有停顿时长 >= min_pause 才计入。
+    过滤掉间隔小于 min_interval 的停顿点。
+
+    参数:
+        audio_path (str): 音频文件路径
+        min_pause (float): 最小停顿时长（秒）
+        noise_threshold (float): 噪音阈值（dB），默认 -35dB
+        min_interval (float): 停顿点之间的最小间隔（秒），默认 5.0
+
+    返回:
+        list: 停顿开始时间点列表（单位：秒），已过滤间隔过小的点
+    """
+    pauses = [
+        start for start, _ in get_audio_silences(audio_path, min_pause, noise_threshold)
+    ]
 
     # 过滤掉间隔小于 min_interval 的停顿点
     if min_interval > 0 and len(pauses) > 0:

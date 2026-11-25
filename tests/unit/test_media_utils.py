@@ -8,8 +8,10 @@ import pytest
 from genvideo.utils.media_utils import (
     AUDIO_FILENAMES,
     ensure_parent_dir,
+    filter_unreadable_images,
     find_audio_in,
     get_media_paths,
+    is_readable_image,
     resolve_dir,
     MediaType,
 )
@@ -156,3 +158,51 @@ class TestGetMediaPaths:
         assert [item.name for item in items] == ["a.mp4", "b.jpg", "c.png"]
         assert items[0].media_type == MediaType.VIDEO
         assert items[1].media_type == MediaType.IMAGE
+
+
+class TestFilterUnreadableImages:
+    """is_readable_image / filter_unreadable_images：剔除损坏图片"""
+
+    @staticmethod
+    def _write_png(path, size=(8, 8)):
+        from PIL import Image
+
+        Image.new("RGB", size, (255, 0, 0)).save(path)
+        return str(path)
+
+    def test_valid_png_is_readable(self, tmp_path):
+        """正常 PNG 判定为可读"""
+        assert is_readable_image(self._write_png(tmp_path / "ok.png"))
+
+    def test_empty_file_is_unreadable(self, tmp_path):
+        """0 字节文件（下载中断）判定为不可读"""
+        broken = tmp_path / "empty.jpg"
+        broken.write_bytes(b"")
+        assert not is_readable_image(str(broken))
+
+    def test_all_zero_file_is_unreadable(self, tmp_path):
+        """全零占位文件判定为不可读（moviepy 会抛 InvalidDataError）"""
+        broken = tmp_path / "zero.jpg"
+        broken.write_bytes(b"\x00" * 4096)
+        assert not is_readable_image(str(broken))
+
+    def test_filter_keeps_valid_and_reports_broken(self, tmp_path):
+        """过滤时保留可读图片，并返回被跳过的路径"""
+        self._write_png(tmp_path / "a_ok.png")
+        (tmp_path / "b_broken.jpg").write_bytes(b"\x00" * 1024)
+
+        items = get_media_paths(str(tmp_path))
+        kept, skipped = filter_unreadable_images(items)
+
+        assert [item.name for item in kept] == ["a_ok.png"]
+        assert [os.path.basename(p) for p in skipped] == ["b_broken.jpg"]
+
+    def test_filter_does_not_validate_videos(self, tmp_path):
+        """视频条目不做解码校验，原样保留"""
+        (tmp_path / "a.mp4").write_bytes(b"")
+
+        items = get_media_paths(str(tmp_path))
+        kept, skipped = filter_unreadable_images(items)
+
+        assert [item.name for item in kept] == ["a.mp4"]
+        assert skipped == []

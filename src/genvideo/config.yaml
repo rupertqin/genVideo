@@ -9,7 +9,9 @@ media:
   dir: null                        # 混合目录（图片+视频放一起）；设置后忽略上面两项
 
   # 音频：写完整文件路径（也可以只写目录，程序会在目录里找 audio.wav / audio.mp3）
-  audio: assets/audio/017、第14节：资产配置的真正含义.mp4
+  # 素材由 scripts/cp-audio.sh 从 CosyVoice 同步进来；字幕与原文稿按同名配对
+  # （audio.m4a -> audio.srt / audio.txt）
+  audio: assets/audio/audio.m4a
 
   # 输出：默认放到 output/ 目录（目录不存在会自动创建）
   output: output/generated.mp4
@@ -26,8 +28,8 @@ video:
   #   3:00                      -> 3 分 0 秒
   #   00:03:00                  -> 时:分:秒
   #   00:03:00.250              -> 精确到毫秒
-  duration: 00:01:00.250
-  # duration: null
+  # duration: 00:00:05.250
+  duration: null
 
   transition: 1.0        # 媒体切换过渡时长（秒）
   encoder: auto          # libx264 | h264_videotoolbox | h264_nvenc | ... | auto（自动探测硬编）
@@ -35,7 +37,18 @@ video:
   bitrate: 5000k         # 视频码率（硬件编码器建议调高，如 12000k）
   animation: false       # 是否给图片加随机缩放/平移动画（会明显降低编码速度）
   backend: frame         # 渲染后端：frame（MoviePy 逐帧，支持视频/动画）| ffmpeg（滤镜链，仅图片，更快）
-  layout: hero     # 画面布局组件：fullscreen（全屏铺满） | card（背景不铺满+标题） | hero（杂志封面风）
+  layout: fullscreen     # 画面布局组件：fullscreen（全屏铺满） | card（背景不铺满+标题） | hero（杂志封面风）
+
+  # 图片切换时机（二选一，min_pause / noise_threshold / min_interval 两种模式都生效）
+  switch:
+    mode: paragraph        # paragraph = 原文稿段落末尾切 | silence = 音频静音段切
+
+    min_pause: 0.7         # 停顿时长下限（秒）：silence 只看这种停顿；paragraph 要求段末落在这类停顿上
+    noise_threshold: -35   # 判静音的阈值（dB）；调高（如 -30）→ 更多低音量段算停顿
+    min_interval: 5.0      # 相邻两个切换点的最小间隔（秒）
+
+    # paragraph 模式专用：段落字数 > min_chars 才在该段末尾切（调小 → 切得更勤）
+    min_chars: 40          # 只数文字与数字，不含空白和标点
 
 
 # ============ 画面布局（video.layout 选哪个就用哪段）============
@@ -49,7 +62,7 @@ layout:
     shadow: 24              # 卡片阴影模糊半径（像素；0 = 不画阴影）
     background_blur: 24     # 背景高斯模糊半径（0 = 不模糊）
     background_darken: 0.35 # 背景压暗强度 0~1（0 = 不压暗）
-    title: null             # 标题文字；null = 自动用音频文件名（去扩展名）
+    title: 刻奇与幻想，昆德拉与拉康             # 标题文字；null = 自动用音频文件名（去扩展名）
     title_size: 60          # 标题字号（像素）
     title_color: "#FFFFFF"  # 标题颜色："#RRGGBB" / [r, g, b]
     title_position: top     # 标题在卡片 top（上方）/ bottom（下方）
@@ -67,7 +80,7 @@ layout:
     grid_alpha: 0.05        # 网格线透明度 0~1
     marks: true             # 是否画四角标记
     accent: "#5E8C7A"       # 角标颜色
-    title: null             # 大背景标题；null = 自动用音频文件名（去扩展名）
+    title: 刻奇与幻想，昆德拉与拉康             # 大背景标题；null = 自动用音频文件名（去扩展名）
     title_size: null        # 基准字号；null = 按高度自适应（1080x1920 下 ≈340）
     title_color: "#1E252861" # 标题颜色（半透明冷墨，末尾 61 = 38% 透明度）
     title_font: null        # 标题字体路径；null = 自动找宋体
