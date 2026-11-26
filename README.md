@@ -461,7 +461,7 @@ video:
   layout: fullscreen     # 画面布局组件：fullscreen | card | hero
   switch:
     mode: paragraph      # paragraph（原文稿段落末尾）| silence（音频静音段）
-    min_pause: 0.7       # 两种模式共用：停顿时长下限（秒）
+    min_pause: 0.3       # 两种模式共用：停顿时长下限（秒）；需小于段落间气口（CosyVoice 约 0.4s）
     noise_threshold: -35 # 两种模式共用：判静音的阈值（dB）
     min_interval: 5.0    # 两种模式共用：相邻切换点的最小间隔（秒）
     min_chars: 40        # paragraph 模式：段落字数 > 该值才在段末切图（只数文字与数字）

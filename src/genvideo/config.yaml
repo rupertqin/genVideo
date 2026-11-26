@@ -17,7 +17,7 @@ media:
   output: output/generated.mp4
 
 video:
-  size: HD_1080P          # 尺寸预设（HD_720P / HD_1080P / PORTRAIT_1080P ...）或 "1280x720"
+  size: PORTRAIT_1080P          # 尺寸预设（HD_720P / HD_1080P / PORTRAIT_1080P ...）或 "1280x720"
   fps: 24                # 帧率；总帧数 = 时长 x fps，直接影响编码耗时
 
   # 输出时长（同时截断音频）；null = 用完整音频
@@ -43,7 +43,8 @@ video:
   switch:
     mode: paragraph        # paragraph = 原文稿段落末尾切 | silence = 音频静音段切
 
-    min_pause: 0.7         # 停顿时长下限（秒）：silence 只看这种停顿；paragraph 要求段末落在这类停顿上
+    min_pause: 0.3         # 停顿时长下限（秒）：silence 只看这种停顿；paragraph 要求段末落在这类停顿上
+                           # 注意要小于段落间的气口长度（CosyVoice 约 0.4 秒），否则 paragraph 模式切不出来
     noise_threshold: -35   # 判静音的阈值（dB）；调高（如 -30）→ 更多低音量段算停顿
     min_interval: 5.0      # 相邻两个切换点的最小间隔（秒）
 

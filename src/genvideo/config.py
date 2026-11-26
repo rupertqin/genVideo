@@ -162,7 +162,7 @@ DEFAULT_CONFIG = {
         # 图片切换时机：paragraph=原文稿段落末尾 | silence=音频静音段
         "switch": {
             "mode": "paragraph",
-            "min_pause": 0.7,
+            "min_pause": 0.3,
             "noise_threshold": -35,
             "min_interval": 5.0,
             "min_chars": 40,
