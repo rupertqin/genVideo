@@ -1,0 +1,368 @@
+"""
+clip_utils.py 模块的单元测试（semantic-video 切片背景）
+
+用临时 SQLite 造表造数、注入假编码器、mock subprocess，不依赖真实库与模型。
+"""
+import sqlite3
+
+import numpy as np
+import pytest
+
+from genvideo.utils import clip_utils
+from genvideo.utils.clip_utils import (
+    ClipInfo,
+    clip_cache_path,
+    cut_clip,
+    load_clips,
+    match_clips,
+    rank_clips,
+    segment_texts,
+)
+from genvideo.utils.subtitle_utils import SubtitleCue
+
+SCHEMA = """
+CREATE TABLE videos (
+    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    width INTEGER DEFAULT 0, height INTEGER DEFAULT 0, fps REAL DEFAULT 0,
+    duration REAL DEFAULT 0, total_frames INTEGER DEFAULT 0, has_audio INTEGER DEFAULT 0,
+    created_at TEXT, analyzed_at TEXT
+);
+CREATE TABLE scenes (
+    id INTEGER PRIMARY KEY, video_id INTEGER NOT NULL, idx INTEGER NOT NULL,
+    start REAL NOT NULL, end REAL NOT NULL, duration REAL NOT NULL,
+    content TEXT, description TEXT, clip_path TEXT, UNIQUE(video_id, idx)
+);
+CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, category TEXT);
+CREATE TABLE scene_tags (scene_id INTEGER, tag_id INTEGER);
+"""
+
+
+def _make_db(tmp_path, rows, tags=()):
+    """构造临时切片库；rows 为 (idx, start, end, description, content) 列表"""
+    video_file = tmp_path / "src.mp4"
+    video_file.write_bytes(b"")
+    db_path = tmp_path / "semantic_video.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(SCHEMA)
+    conn.execute(
+        "INSERT INTO videos(id, path, name) VALUES (1, ?, 'src.mp4')", (str(video_file),)
+    )
+    for index, start, end, description, content in rows:
+        conn.execute(
+            "INSERT INTO scenes(video_id, idx, start, end, duration, description, content)"
+            " VALUES (1, ?, ?, ?, ?, ?, ?)",
+            (index, start, end, end - start, description, content),
+        )
+    for tag_index, (name, category) in enumerate(tags, start=1):
+        conn.execute("INSERT INTO tags(id, name, category) VALUES (?, ?, ?)",
+                     (tag_index, name, category))
+        conn.execute(
+            "INSERT INTO scene_tags(scene_id, tag_id) VALUES (?, ?)", (1, tag_index)
+        )
+    conn.commit()
+    conn.close()
+    return str(db_path)
+
+
+class TestLoadClips:
+    """load_clips：只读查询 + 数据契约校验"""
+
+    def test_loads_valid_clips_with_tags(self, tmp_path):
+        """正常切片被加载，标签聚合到 ClipInfo.tags"""
+        db_path = _make_db(
+            tmp_path,
+            [(0, 10.0, 20.0, "一匹马在雾中拉车", "b_roll")],
+            tags=[("人物", "内容"), ("中景", "景别")],
+        )
+
+        clips = load_clips(db_path)
+
+        assert len(clips) == 1
+        clip = clips[0]
+        assert clip.clip_id == "1-0"
+        assert clip.start == 10.0 and clip.end == 20.0
+        assert clip.duration == pytest.approx(10.0)
+        assert clip.description == "一匹马在雾中拉车"
+        assert clip.content == "b_roll"
+        assert set(clip.tags) == {"人物", "中景"}
+
+    def test_skips_bad_records(self, tmp_path):
+        """描述为空 / 时间无效 / 源文件缺失的记录被跳过，好记录保留"""
+        db_path = _make_db(
+            tmp_path,
+            [
+                (0, 10.0, 20.0, "可用切片", "b_roll"),
+                (1, 20.0, 30.0, "   ", "b_roll"),
+                (2, 30.0, 30.0, "时间无效", "b_roll"),
+            ],
+        )
+        # 再挂一个源文件已丢失的视频（semantic-video 常见：临时文件被清理）
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "INSERT INTO videos(id, path, name) VALUES (2, '/nonexistent/ghost.mp4', 'ghost.mp4')"
+        )
+        conn.execute(
+            "INSERT INTO scenes(video_id, idx, start, end, duration, description)"
+            " VALUES (2, 0, 0, 5, 5, '源文件已不在')"
+        )
+        conn.commit()
+        conn.close()
+
+        clips = load_clips(db_path)
+
+        assert [clip.description for clip in clips] == ["可用切片"]
+
+    def test_missing_db_raises(self, tmp_path):
+        """数据库文件不存在时抛出 FileNotFoundError"""
+        with pytest.raises(FileNotFoundError):
+            load_clips(str(tmp_path / "nope.db"))
+
+    def test_none_db_raises(self):
+        """未配置数据库路径时抛出 ValueError"""
+        with pytest.raises(ValueError):
+            load_clips(None)
+
+    def test_missing_table_raises(self, tmp_path):
+        """表结构不符时抛出 RuntimeError"""
+        db_path = tmp_path / "empty.db"
+        sqlite3.connect(db_path).close()
+
+        with pytest.raises(RuntimeError):
+            load_clips(str(db_path))
+
+
+class TestSegmentTexts:
+    """segment_texts：按格子收集字幕文字"""
+
+    def test_collects_cues_by_midpoint(self):
+        """字幕按中点归属格子并拼接"""
+        cues = [
+            SubtitleCue(0.0, 2.0, "第一句。"),
+            SubtitleCue(2.0, 4.0, "第二句。"),
+            SubtitleCue(4.0, 6.0, "第三句。"),
+        ]
+        texts = segment_texts([0.0, 4.0, 6.0], cues)
+        assert texts == ["第一句。第二句。", "第三句。"]
+
+    def test_empty_segment_inherits_neighbour(self):
+        """没有字幕的格子沿用相邻格文本（优先后面一格）"""
+        cues = [
+            SubtitleCue(0.0, 1.0, "只在第一格"),
+            SubtitleCue(10.0, 11.0, "只在第三格"),
+        ]
+        texts = segment_texts([0.0, 5.0, 10.0, 15.0], cues)
+        assert texts == ["只在第一格", "只在第三格", "只在第三格"]
+
+    def test_last_empty_segment_falls_back_to_previous(self):
+        """最后一格没有字幕时取前一格"""
+        cues = [SubtitleCue(0.0, 1.0, "只有第一格有字")]
+        texts = segment_texts([0.0, 5.0, 10.0], cues)
+        assert texts == ["只有第一格有字", "只有第一格有字"]
+
+    def test_all_empty_raises(self):
+        """所有格子都没有字幕时报错"""
+        with pytest.raises(ValueError):
+            segment_texts([0.0, 5.0], [])
+
+    def test_too_few_points_raises(self):
+        """切换点不足两格时报错"""
+        with pytest.raises(ValueError):
+            segment_texts([0.0], [])
+
+
+class _FakeEncoder:
+    """按文本查表的假编码器（记录调用，便于断言缓存生效）"""
+
+    def __init__(self, table):
+        self.table = table
+        self.calls = []
+
+    def encode(self, texts, **kwargs):
+        self.calls.append(list(texts))
+        return np.array([self.table[text] for text in texts], dtype=np.float32)
+
+
+class TestMatchClips:
+    """match_clips：向量打分取 top-1 + 缓存"""
+
+    @staticmethod
+    def _clips():
+        return [
+            ClipInfo("1-0", "/v.mp4", 0.0, 5.0, 5.0, "马在雾中拉车"),
+            ClipInfo("1-1", "/v.mp4", 5.0, 10.0, 5.0, "一个人在房间里读书"),
+        ]
+
+    def test_picks_highest_similarity(self, tmp_path):
+        """每格取余弦相似度最高的切片"""
+        encoder = _FakeEncoder({
+            "马在雾中拉车": np.array([1.0, 0.0], dtype=np.float32),
+            "一个人在房间里读书": np.array([0.0, 1.0], dtype=np.float32),
+            "讲到雾中的马": np.array([1.0, 0.0], dtype=np.float32),
+            "讲到读书的人": np.array([0.0, 1.0], dtype=np.float32),
+        })
+
+        results = match_clips(
+            ["讲到雾中的马", "讲到读书的人"],
+            self._clips(),
+            "fake-model",
+            cache_path=str(tmp_path / "emb.npz"),
+            encoder=encoder,
+        )
+
+        assert [clip.clip_id for clip, _ in results] == ["1-0", "1-1"]
+        assert results[0][1] > 0.9
+
+    def test_cache_reused_across_runs(self, tmp_path):
+        """第二次运行只编码格子文本，切片描述走缓存"""
+        cache_file = str(tmp_path / "emb.npz")
+        table = {
+            "马在雾中拉车": np.array([1.0, 0.0], dtype=np.float32),
+            "一个人在房间里读书": np.array([0.0, 1.0], dtype=np.float32),
+            "讲到雾中的马": np.array([1.0, 0.0], dtype=np.float32),
+        }
+        first = _FakeEncoder(table)
+        match_clips(["讲到雾中的马"], self._clips(), "m", cache_path=cache_file, encoder=first)
+        assert len(first.calls[0]) == 2  # 首轮编码了两条描述
+
+        second = _FakeEncoder(table)
+        match_clips(["讲到雾中的马"], self._clips(), "m", cache_path=cache_file, encoder=second)
+        assert second.calls == [["讲到雾中的马"]]  # 只剩格子文本
+
+    def test_empty_inputs(self):
+        """没有切片时报错，没有文本时返回空"""
+        with pytest.raises(ValueError):
+            match_clips(["x"], [], "m", cache_path=None, encoder=_FakeEncoder({}))
+        assert match_clips([], self._clips(), "m", cache_path=None, encoder=_FakeEncoder({})) == []
+
+
+class TestRankClips:
+    """rank_clips：内容相似度 + 时长不足惩罚，返回每格排序候选"""
+
+    @staticmethod
+    def _clips():
+        return [
+            ClipInfo("short-0", "/v.mp4", 0.0, 4.0, 4.0, "马在雾中拉车"),
+            ClipInfo("long-1", "/v.mp4", 5.0, 25.0, 20.0, "马在雾中慢慢走"),
+        ]
+
+    @staticmethod
+    def _encoder(long_similarity):
+        """短切片相似度固定为 1.0，长切片为 long_similarity（点积即相似度）"""
+        return _FakeEncoder({
+            "马在雾中拉车": np.array([1.0, 0.0], dtype=np.float32),
+            "马在雾中慢慢走": np.array([long_similarity, 0.0], dtype=np.float32),
+            "讲到雾中的马": np.array([1.0, 0.0], dtype=np.float32),
+        })
+
+    def test_ranks_all_candidates_by_similarity(self):
+        """不给 needs 时纯按相似度降序，且返回每格全部候选"""
+        ranked = rank_clips(
+            ["讲到雾中的马"], self._clips(), "m",
+            cache_path=None, encoder=self._encoder(0.95),
+        )
+
+        assert len(ranked) == 1
+        assert [clip.clip_id for clip, _ in ranked[0]] == ["short-0", "long-1"]
+        assert ranked[0][0][1] == pytest.approx(1.0)
+
+    def test_covering_clip_wins_within_small_gap(self):
+        """相似度接近时，时长够用的候选优先（短片段被扣分）"""
+        ranked = rank_clips(
+            ["讲到雾中的马"], self._clips(), "m",
+            cache_path=None, needs=[20.0], encoder=self._encoder(0.95),
+        )
+
+        assert [clip.clip_id for clip, _ in ranked[0]] == ["long-1", "short-0"]
+        assert ranked[0][0][1] == pytest.approx(0.95)
+
+    def test_penalty_does_not_override_clear_content_gap(self):
+        """内容差距明显时，时长不足的候选仍排第一（只扣有限的分）"""
+        ranked = rank_clips(
+            ["讲到雾中的马"], self._clips(), "m",
+            cache_path=None, needs=[20.0], encoder=self._encoder(0.5),
+        )
+
+        assert ranked[0][0][0].clip_id == "short-0"
+        # 4s 覆盖 20s = 0.2 -> 1.0 - 0.1 * (1 - 0.2) = 0.92
+        assert ranked[0][0][1] == pytest.approx(0.92)
+
+    def test_needs_length_mismatch_raises(self):
+        """needs 与格子数不一致时报错"""
+        with pytest.raises(ValueError):
+            rank_clips(
+                ["讲到雾中的马", "讲到读书的人"], self._clips(), "m",
+                cache_path=None, needs=[5.0], encoder=self._encoder(0.9),
+            )
+
+    def test_empty_inputs(self):
+        """没有切片时报错，没有文本时返回空"""
+        with pytest.raises(ValueError):
+            rank_clips(["x"], [], "m", cache_path=None, encoder=self._encoder(0.9))
+        assert rank_clips([], self._clips(), "m", cache_path=None, encoder=self._encoder(0.9)) == []
+
+
+class TestCutClip:
+    """cut_clip：ffmpeg 参数与缓存"""
+
+    @staticmethod
+    def _clip(duration):
+        return ClipInfo("1-0", "/src.mp4", 120.0, 120.0 + duration, duration, "描述")
+
+    def test_cuts_long_clip_once(self, tmp_path, monkeypatch):
+        """片段够长：一次截取，命令带映射/去字幕/去音轨/缩放裁切"""
+        calls = []
+        monkeypatch.setattr(clip_utils.subprocess, "run",
+                            lambda cmd, **kw: calls.append(cmd) or type("R", (), {"returncode": 0, "stderr": ""})())
+
+        dst = str(tmp_path / "out.mp4")
+        cut_clip(self._clip(20.0), dst, duration=5.0, stage_size=(320, 180), fps=10, ffmpeg="ffmpeg")
+
+        assert len(calls) == 1
+        command = " ".join(calls[0])
+        assert "-map 0:v:0" in command
+        assert "-sn" in command and "-dn" in command and "-an" in command
+        assert "scale=320:180:force_original_aspect_ratio=increase,crop=320:180" in command
+        assert "-t 5.000" in command
+
+    def test_short_clip_loops_via_concat(self, tmp_path, monkeypatch):
+        """片段偏短：先切整段再 concat 重复（避免 -stream_loop 从文件头循环）"""
+        calls = []
+        monkeypatch.setattr(clip_utils.subprocess, "run",
+                            lambda cmd, **kw: calls.append(cmd) or type("R", (), {"returncode": 0, "stderr": ""})())
+
+        dst = str(tmp_path / "out.mp4")
+        cut_clip(self._clip(2.0), dst, duration=6.0, stage_size=(320, 180), fps=10, ffmpeg="ffmpeg")
+
+        assert len(calls) == 2
+        assert "concat" in calls[1]
+        assert "-stream_loop" not in " ".join(" ".join(cmd) for cmd in calls)
+        assert "-t 6.000" in " ".join(calls[1])
+
+    def test_existing_file_is_reused(self, tmp_path, monkeypatch):
+        """目标文件已存在时不重复截取"""
+        dst = tmp_path / "out.mp4"
+        dst.write_bytes(b"x")
+        monkeypatch.setattr(clip_utils.subprocess, "run",
+                            lambda *a, **k: pytest.fail("不应调用 ffmpeg"))
+
+        assert cut_clip(self._clip(20.0), str(dst), 5.0, (320, 180), 10) == str(dst)
+
+    def test_ffmpeg_failure_raises(self, tmp_path, monkeypatch):
+        """ffmpeg 返回非 0 时抛出带 stderr 的异常"""
+        monkeypatch.setattr(
+            clip_utils.subprocess, "run",
+            lambda cmd, **kw: type("R", (), {"returncode": 1, "stderr": "boom: invalid data"})(),
+        )
+
+        with pytest.raises(RuntimeError, match="截取切片失败"):
+            cut_clip(self._clip(20.0), str(tmp_path / "o.mp4"), 5.0, (320, 180), 10, ffmpeg="ffmpeg")
+
+
+class TestClipCachePath:
+    """clip_cache_path：缓存命名"""
+
+    def test_name_contains_key_fields(self, tmp_path):
+        """文件名包含切片、区间、时长、尺寸与帧率"""
+        path = clip_cache_path(str(tmp_path), TestCutClip._clip(9.0), 5.0, (320, 180), 24)
+
+        assert path.endswith("1-0_120.00_129.00_5.00_320x180_24.mp4")

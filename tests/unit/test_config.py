@@ -225,9 +225,10 @@ class TestLoadConfig:
         不断言具体取值：config.yaml 是给用户改的，取值可以自定义。
         """
         config = load_config(default_config_path())
-        for section, defaults in DEFAULT_CONFIG.items():
-            assert section in config, f"缺少区块: {section}"
-            assert set(defaults) <= set(config[section]), f"{section} 缺少键"
+        for key, defaults in DEFAULT_CONFIG.items():
+            assert key in config, f"缺少配置项: {key}"
+            if isinstance(defaults, dict):
+                assert set(defaults) <= set(config[key]), f"{key} 缺少键"
 
     def test_partial_override_merges_with_defaults(self, tmp_path):
         """只写部分键时其余键回落默认值"""
@@ -238,7 +239,8 @@ class TestLoadConfig:
         assert config["subtitle"]["size"] == 48
         assert config["subtitle"]["bottom"] == 0.2
         assert config["subtitle"]["stroke_width"] == DEFAULT_CONFIG["subtitle"]["stroke_width"]
-        assert config["video"] == DEFAULT_CONFIG["video"]
+        assert config["fps"] == DEFAULT_CONFIG["fps"]
+        assert config["switch"] == DEFAULT_CONFIG["switch"]
 
     def test_empty_file_returns_defaults(self, tmp_path):
         """空配置文件等同默认"""

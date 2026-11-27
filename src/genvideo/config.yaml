@@ -3,10 +3,32 @@
 # 优先级：命令行参数 > 本文件 > 代码内置默认值
 # 即：这里配的是默认值，命令行仍可临时覆盖（例如 --subtitle-size 48）。
 
+# ============ 视频输出 ============
+size: 尺寸预设（HD_720P          # 尺寸预设（HD_720P / HD_1080P / PORTRAIT_1080P  PORTRAIT_720P ...）或 "1280x720"
+fps: 24                # 帧率；总帧数 = 时长 x fps，直接影响编码耗时
+
+# 输出时长（同时截断音频）；null = 用完整音频
+# 支持多种写法，可精确到毫秒：
+#   180        -> 180 秒
+#   180.5      -> 180.5 秒
+#   180s / 3m / 1.5h          -> 带单位
+#   3:00                      -> 3 分 0 秒
+#   00:03:00                  -> 时:分:秒
+#   00:03:00.250              -> 精确到毫秒
+# duration: 00:00:05.250
+duration: null
+transition: 1.0        # 媒体切换过渡时长（秒）
+encoder: auto          # libx264 | h264_videotoolbox | h264_nvenc | ... | auto（自动探测硬编）
+preset: veryfast       # 仅 libx264 生效：ultrafast ... medium ... veryslow
+bitrate: 5000k         # 视频码率（硬件编码器建议调高，如 12000k）
+animation: false       # 是否给图片加随机缩放/平移动画（会明显降低编码速度）
+backend: frame         # 渲染后端：frame（MoviePy 逐帧，支持视频/动画）| ffmpeg（滤镜链，仅图片，更快）
+layout: fullscreen     # 画面布局组件：fullscreen（全屏铺满） | card（背景不铺满+标题） | hero（杂志封面风）
+
+# ============ 素材输入 ============
 media:
-  images: assets/images            # 图片目录
-  videos: null                     # 视频目录（可选；图片与视频会混在一起轮播）
-  dir: null                        # 混合目录（图片+视频放一起）；设置后忽略上面两项
+  # 素材目录：图片与视频混放，按文件名排序轮播（也可用 --media 临时指定）
+  dir: assets/images
 
   # 音频：写完整文件路径（也可以只写目录，程序会在目录里找 audio.wav / audio.mp3）
   # 素材由 scripts/cp-audio.sh 从 CosyVoice 同步进来；字幕与原文稿按同名配对
@@ -16,44 +38,32 @@ media:
   # 输出：默认放到 output/ 目录（目录不存在会自动创建）
   output: output/generated.mp4
 
-video:
-  size: PORTRAIT_1080P          # 尺寸预设（HD_720P / HD_1080P / PORTRAIT_1080P ...）或 "1280x720"
-  fps: 24                # 帧率；总帧数 = 时长 x fps，直接影响编码耗时
-
-  # 输出时长（同时截断音频）；null = 用完整音频
-  # 支持多种写法，可精确到毫秒：
-  #   180        -> 180 秒
-  #   180.5      -> 180.5 秒
-  #   180s / 3m / 1.5h          -> 带单位
-  #   3:00                      -> 3 分 0 秒
-  #   00:03:00                  -> 时:分:秒
-  #   00:03:00.250              -> 精确到毫秒
-  # duration: 00:00:05.250
-  duration: null
-
-  transition: 1.0        # 媒体切换过渡时长（秒）
-  encoder: auto          # libx264 | h264_videotoolbox | h264_nvenc | ... | auto（自动探测硬编）
-  preset: veryfast       # 仅 libx264 生效：ultrafast ... medium ... veryslow
-  bitrate: 5000k         # 视频码率（硬件编码器建议调高，如 12000k）
-  animation: false       # 是否给图片加随机缩放/平移动画（会明显降低编码速度）
-  backend: frame         # 渲染后端：frame（MoviePy 逐帧，支持视频/动画）| ffmpeg（滤镜链，仅图片，更快）
-  layout: fullscreen     # 画面布局组件：fullscreen（全屏铺满） | card（背景不铺满+标题） | hero（杂志封面风）
-
-  # 图片切换时机（二选一，min_pause / noise_threshold / min_interval 两种模式都生效）
-  switch:
-    mode: paragraph        # paragraph = 原文稿段落末尾切 | silence = 音频静音段切
-
-    min_pause: 0.3         # 停顿时长下限（秒）：silence 只看这种停顿；paragraph 要求段末落在这类停顿上
-                           # 注意要小于段落间的气口长度（CosyVoice 约 0.4 秒），否则 paragraph 模式切不出来
-    noise_threshold: -35   # 判静音的阈值（dB）；调高（如 -30）→ 更多低音量段算停顿
-    min_interval: 5.0      # 相邻两个切换点的最小间隔（秒）
-
-    # paragraph 模式专用：段落字数 > min_chars 才在该段末尾切（调小 → 切得更勤）
-    min_chars: 40          # 只数文字与数字，不含空白和标点
+  # 素材类型：dir = 本地素材目录轮播（默认，老功能）| database = semantic-video 切片库
+  type: database
+  database:
+    # semantic-video 的 SQLite，只读查询（对方项目按数据库服务使用）
+    db: /Volumes/T9/code/semantic-video/output/semantic_video.db
+    # 向量模型：sentence-transformers 模型名或本地路径（首次使用需下载）
+    model: BAAI/bge-small-zh-v1.5
+    # 截取片段与向量缓存目录（相对项目根目录）
+    cache_dir: output/.clips
 
 
-# ============ 画面布局（video.layout 选哪个就用哪段）============
-layout:
+# 图片切换时机（二选一，min_pause / noise_threshold / min_interval 两种模式都生效）
+switch:
+  mode: paragraph        # paragraph = 原文稿段落末尾切 | silence = 音频静音段切
+
+  min_pause: 0.3         # 停顿时长下限（秒）：silence 只看这种停顿；paragraph 要求段末落在这类停顿上
+                         # 注意要小于段落间的气口长度（CosyVoice 约 0.4 秒），否则 paragraph 模式切不出来
+  noise_threshold: -35   # 判静音的阈值（dB）；调高（如 -30）→ 更多低音量段算停顿
+  min_interval: 5.0      # 相邻两个切换点的最小间隔（秒）
+
+  # paragraph 模式专用：段落字数 > min_chars 才在该段末尾切（调小 → 切得更勤）
+  min_chars: 40          # 只数文字与数字，不含空白和标点
+
+
+# ============ 画面布局参数（layout 选哪个就用哪段）============
+layouts:
   fullscreen:
     position: center        # 裁剪位置：center / left / right / top / bottom
 

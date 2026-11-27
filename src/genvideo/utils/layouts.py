@@ -11,7 +11,7 @@
                   超大背景标题 + 四角标记（杂志封面风，非卡片）
 
 新布局用 ``@register_layout("名字")`` 注册即可，随后在 config.yaml 里
-``video.layout`` 切换。
+``layout`` 切换。
 """
 from __future__ import annotations
 

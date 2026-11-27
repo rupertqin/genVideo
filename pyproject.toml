@@ -34,6 +34,10 @@ dev = [
     "pytest-cov>=4.0",
     "imageio-ffmpeg",
 ]
+# semantic-video 切片段素材（media.type=database）所需的向量模型
+clips = [
+    "sentence-transformers>=3.0",
+]
 
 [project.scripts]
 genvideo = "genvideo.generate:main"

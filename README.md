@@ -64,12 +64,9 @@ subtitle:
   path: assets/audio/017、第14节：资产配置的真正含义.srt
 ```
 
-需要图片和视频混排时，在 `config.yaml` 里加一个视频目录：
-
-```yaml
-media:
-  videos: assets/videos
-```
+**图片与视频混排**：放在同一个目录即可（`config.yaml` 的 `media.dir`，默认 `assets/images`），
+程序按扩展名区分图片与视频，再按文件名排序依次轮播。一个项目只用一个素材目录，
+想换目录改 `media.dir`，或用 `--media` 临时指定。
 
 兼容旧目录：默认的 `assets/images`、`assets/audio` 不存在时，会依次回退到
 `media/`、`images/`（图片）和项目根目录（音频），并打印提示告诉你用了哪个、怎么迁移。
@@ -149,8 +146,8 @@ python -m genvideo
 
 - 扫描 `images/` 目录中的图片
 - 按 `media.audio` 读音频，并按同名配对读取字幕（`.srt`）与原文稿（`.txt`）
-- 按 `video.switch.mode` 决定切图时机：
-  - `paragraph`（默认）：切分原文稿段落，把每段末尾（段落字数 > `video.switch.min_chars`）对应到音频时间点
+- 按 `switch.mode` 决定切图时机：
+  - `paragraph`（默认）：切分原文稿段落，把每段末尾（段落字数 > `switch.min_chars`）对应到音频时间点
   - `silence`：检测音频静音段，在停顿处切图
 - 两种模式共用 `min_pause`（停顿时长下限）、`noise_threshold`（判静音阈值）、`min_interval`（相邻切换点最小间隔）
 - 生成轮播视频 `generated.mp4`
@@ -207,13 +204,7 @@ python -m genvideo --duration 90              # 90 秒
 python -m genvideo --duration 90s             # 带单位：90s / 3m / 1.5h
 python -m genvideo --duration 00:01:30.250    # 精确到毫秒
 
-# 指定图片目录
-python -m genvideo --images ./my_images
-
-# 指定视频目录（与图片一起轮播）
-python -m genvideo --videos ./my_videos
-
-# 图片和视频放在同一个目录（设置后忽略上面两项）
+# 指定素材目录（图片与视频混放）
 python -m genvideo --media ./my_media
 
 # 指定音频：文件或目录皆可
@@ -226,10 +217,7 @@ python -m genvideo --audio ./my_audio_dir
 项目支持图片和视频混合轮播：
 
 ```bash
-# 图片 + 视频目录（在 config.yaml 里配好，或用参数）
-python -m genvideo --images ./images --videos ./videos
-
-# 图片和视频放在同一个目录
+# 图片和视频放在同一个目录（在 config.yaml 里配好，或用参数）
 python -m genvideo --media ./media
 ```
 
@@ -448,30 +436,33 @@ def test_generate_video_workflow():
 项目根目录的 `config.yaml` 保存各项默认值，**优先级：命令行参数 > config.yaml > 代码内置默认值**。
 
 ```yaml
-video:
-  size: HD_720P          # 尺寸预设或 "1280x720"
-  fps: 24                # 帧率（总帧数 = 时长 x fps，直接影响耗时）
-  duration: null         # 输出时长；null = 用完整音频（写法见下）
-  transition: 1.0        # 媒体切换过渡时长（秒）
-  encoder: auto          # libx264 | h264_videotoolbox | h264_nvenc | ... | auto
-  preset: veryfast       # 仅 libx264 生效
-  bitrate: 5000k
-  animation: false       # 图片是否加随机缩放/平移动画
-  backend: frame         # frame（MoviePy 逐帧）| ffmpeg（滤镜链，仅图片，更快）
-  layout: fullscreen     # 画面布局组件：fullscreen | card | hero
-  switch:
-    mode: paragraph      # paragraph（原文稿段落末尾）| silence（音频静音段）
-    min_pause: 0.3       # 两种模式共用：停顿时长下限（秒）；需小于段落间气口（CosyVoice 约 0.4s）
-    noise_threshold: -35 # 两种模式共用：判静音的阈值（dB）
-    min_interval: 5.0    # 两种模式共用：相邻切换点的最小间隔（秒）
-    min_chars: 40        # paragraph 模式：段落字数 > 该值才在段末切图（只数文字与数字）
+size: HD_720P            # 尺寸预设或 "1280x720"
+fps: 24                  # 帧率（总帧数 = 时长 x fps，直接影响耗时）
+duration: null           # 输出时长；null = 用完整音频（写法见下）
+transition: 1.0          # 媒体切换过渡时长（秒）
+encoder: auto            # libx264 | h264_videotoolbox | h264_nvenc | ... | auto
+preset: veryfast         # 仅 libx264 生效
+bitrate: 5000k
+animation: false         # 图片是否加随机缩放/平移动画
+backend: frame           # frame（MoviePy 逐帧）| ffmpeg（滤镜链，仅图片，更快）
+layout: fullscreen       # 画面布局组件：fullscreen | card | hero
+
+switch:
+  mode: paragraph        # paragraph（原文稿段落末尾）| silence（音频静音段）
+  min_pause: 0.3         # 两种模式共用：停顿时长下限（秒）；需小于段落间气口（CosyVoice 约 0.4s）
+  noise_threshold: -35   # 两种模式共用：判静音的阈值（dB）
+  min_interval: 5.0      # 两种模式共用：相邻切换点的最小间隔（秒）
+  min_chars: 40          # paragraph 模式：段落字数 > 该值才在段末切图（只数文字与数字）
 
 media:
-  images: assets/images            # 图片目录
-  videos: null                     # 视频目录（可选）
-  dir: null                        # 混合目录（图片+视频放一起）；设置后忽略上面两项
+  dir: assets/images               # 素材目录（图片与视频混放，按文件名排序轮播）
   audio: assets/audio/audio.m4a    # 音频完整路径（写目录则在该目录里找 audio.wav/audio.mp3）
   output: output/generated.mp4     # 输出文件（目录不存在会自动创建）
+  type: dir                        # dir（本地素材轮播，默认）| database（semantic-video 切片库）
+  database:                        # type=database 时生效（见「切片背景」章节）
+    db: /path/to/semantic_video.db # semantic-video 的 SQLite（只读）
+    model: BAAI/bge-small-zh-v1.5  # 向量模型名或本地路径
+    cache_dir: output/.clips       # 截取片段与向量缓存
 
 subtitle:
   enabled: true          # 是否叠加字幕
@@ -489,12 +480,11 @@ subtitle:
   box_alpha: 150         # 底色透明度 0-255（0 = 只描边不画底色）
 ```
 
-**输出时长** `video.duration` 支持多种写法（可精确到毫秒），留空即用完整音频：
+**输出时长** `duration` 支持多种写法（可精确到毫秒），留空即用完整音频：
 
 ```yaml
-video:
-  duration: 00:03:00        # 3 分钟；也可写 180 / 180.5 / 180s / 3m / 1.5h / 3:00 / 00:03:00.250
-  # duration: null          # 不限制，用完整音频
+duration: 00:03:00          # 3 分钟；也可写 180 / 180.5 / 180s / 3m / 1.5h / 3:00 / 00:03:00.250
+# duration: null            # 不限制，用完整音频
 ```
 
 只写想改的键即可，其余自动回落内置默认值。例如做竖屏短视频的字幕样式：
@@ -517,9 +507,40 @@ python -m genvideo --subtitle-size 20      # 只改这一项，其余沿用 conf
 > `config.yaml` 解析失败会直接报错并指出文件路径（不会静默忽略你的配置）。
 > 读取它需要 `PyYAML`（已在 pyproject.toml 中）。
 
+### 切片背景（semantic-video）
+
+把背景从「本地图片轮播」换成「按解说内容自动配影片镜头」：沿用现有切换点把时间轴切成格子，
+取每格内的字幕文字，与 semantic-video 库里每个切片的语义描述做向量相似度打分，取分数最高的
+切片作为该格背景（每格必有结果，日志会打印相似度，方便人工判断选片质量）。
+
+```bash
+# 1. 安装可选依赖（sentence-transformers）
+pip install -e ".[clips]"
+
+# 2. 首次运行会下载向量模型（约 95MB；境外站点先 proxy_on）
+#    如果 HF 镜像不可用，可临时指定官方站点：
+HF_ENDPOINT=https://huggingface.co python -m genvideo
+
+# 3. 在 config.yaml 打开
+#    media.type: database
+#    media.database.db: /Volumes/T9/code/semantic-video/output/semantic_video.db
+python -m genvideo
+```
+
+要点：
+
+- **直接查库**：`src` 以只读方式连接 semantic-video 的 SQLite（`media.database.db`），不导出清单；
+  库里没有可用切片（源文件缺失、描述为空、时间无效）时会打印汇总并跳过，需要对方修数据。
+- **只能配 `backend: frame`**：ffmpeg 滤镜链后端只支持图片轮播，配错会直接报错。
+- **画面按 fullscreen 铺满**：切片会缩放到成片尺寸并裁切（cover），`card` / `hero` 的布局参数不生效。
+- **片段时长**：切片比格子短则循环填满，长了则截断；截取结果与向量都存在 `media.database.cache_dir`，
+  同一格重复渲染直接复用。
+- **匹配质量**：分数是余弦相似度，中文小模型下 0.4~0.6 属正常区间；想更准可以换更大的模型
+  （`media.database.model` 支持任意 sentence-transformers 模型名或本地路径）。
+
 ### 画面布局组件
 
-画面层是**可插拔的组件**，用 `video.layout` 切换（`--layout` 可临时覆盖）。
+画面层是**可插拔的组件**，用 `layout` 切换（`--layout` 可临时覆盖）。
 内置两个，字幕是另一个独立组件，始终叠加在上面：
 
 | 组件 | 说明 |
@@ -528,10 +549,9 @@ python -m genvideo --subtitle-size 20      # 只改这一项，其余沿用 conf
 | `card` | 卡片式：背景模糊压暗铺满 + 前景留边圆角卡片（不铺满）+ 标题 |
 
 ```yaml
-video:
-  layout: card           # fullscreen | card
+layout: card             # fullscreen | card
 
-layout:
+layouts:
   card:
     inset: 0.07             # 卡片四周留白（占短边比例）
     radius: 40              # 圆角半径（像素）
@@ -551,7 +571,7 @@ python -m genvideo --layout card
 
 **新增一个组件**：在 `src/genvideo/utils/layouts.py` 里写一个函数（签名
 `fn(source_image, video_size, duration, options) -> frame(t)`），用
-`@register_layout("名字")` 注册即可，随后 `video.layout: 名字` 就能用。
+`@register_layout("名字")` 注册即可，随后 `layout: 名字` 就能用。
 
 ### VideoSize 预设类
 
@@ -616,6 +636,7 @@ genVideo/
 │           ├── video_utils.py    # 视频处理工具
 │           ├── subtitle_utils.py # 字幕解析与渲染
 │           ├── script_utils.py   # CosyVoice 三件套 + 原文稿段落切图时机
+│           ├── clip_utils.py     # semantic-video 切片背景：查库/匹配/截取
 │           ├── layouts.py        # 画面布局组件（fullscreen / card / hero，可插拔）
 │           ├── slideshow_utils.py # 轮播控制器
 │           └── animation_utils.py # 动画效果工具
@@ -664,18 +685,19 @@ genVideo/
 
 ### 常见问题
 
-#### 1. 找不到图片文件
+#### 1. 找不到素材文件
 
 ```
-错误: 未找到图片目录 `assets/images`。
+错误: 素材目录不存在: assets/images
+错误: 目录 `assets/images` 中没有可用的媒体文件。
 ```
 
 **解决方案**：
 
-- 把图片放入 `assets/images/`，或在 `config.yaml` 里改 `media.images`
-- 确保图片格式正确（jpg, jpeg, png, gif, webp, tiff, bmp）
-- 临时指定：`--images ./my_images`
-- 若你的图片在旧目录，可在 `config.yaml` 写 `media.images: media`
+- 把图片/视频放入 `assets/images/`，或在 `config.yaml` 里改 `media.dir`
+- 确保素材格式正确（图片 jpg/jpeg/png/gif/webp/tiff/bmp；视频 mp4/mov/avi/mkv/webm/m4v/flv）
+- 临时指定：`--media ./my_media`
+- 若素材在旧目录，可在 `config.yaml` 写 `media.dir: media`
 
 #### 2. 找不到音频文件
 

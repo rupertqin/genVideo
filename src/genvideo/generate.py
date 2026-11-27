@@ -18,7 +18,17 @@ from genvideo.utils.media_utils import (
     find_audio_in,
     ensure_parent_dir,
     filter_unreadable_images,
+    MediaItem,
     MediaType,
+)
+from genvideo.utils.clip_utils import (
+    EMBEDDING_CACHE_NAME,
+    ClipInfo,
+    clip_cache_path,
+    cut_clip,
+    load_clips,
+    rank_clips,
+    segment_texts,
 )
 from genvideo.utils.script_utils import (
     find_script_path,
@@ -59,12 +69,70 @@ from genvideo.render.ffmpeg import render_slideshow_ffmpeg
 from genvideo.render.progress import FpsMeter
 
 # create_slideshow 的程序化默认值（与 config.yaml 的内置默认同源）
-DEFAULT_VIDEO = DEFAULT_CONFIG["video"]
-DEFAULT_PRESET = DEFAULT_VIDEO["preset"]
+DEFAULT_PRESET = DEFAULT_CONFIG["preset"]
+DEFAULT_MEDIA_DATABASE = DEFAULT_CONFIG["media"]["database"]
 
 # 默认图片/音频目录不存在时，按顺序回退的旧目录（兼容既有项目结构）
 LEGACY_MEDIA_DIRS = ("media", "images")
 LEGACY_AUDIO_DIRS = (".", "media")
+
+
+def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache_dir,
+                            stage_size, fps, transition_duration):
+    """
+    每个格子的字幕文字 → 匹配 semantic-video 切片 → 截取成背景视频。
+
+    返回:
+        list[MediaItem]: 与格子一一对应的视频媒体
+    """
+    if not cues:
+        raise ValueError(
+            "media.type=database 需要字幕文件：格子文字来自字幕，请提供 .srt 或用 --subtitles 指定。"
+        )
+
+    clips = load_clips(clip_db)
+    texts = segment_texts(change_points, cues)
+    total = len(change_points) - 1
+
+    # 每格需要的时长（多留 transition 与 0.2s 冗余，避免边界抖动）
+    needs = [
+        (end - start) + (transition_duration if index < total - 1 else 0) + 0.2
+        for index, (start, end) in enumerate(zip(change_points, change_points[1:]))
+    ]
+
+    cache_path = os.path.join(clip_cache_dir, EMBEDDING_CACHE_NAME)
+    candidates = rank_clips(texts, clips, clip_model, cache_path=cache_path, needs=needs)
+
+    print("切片匹配:")
+    media_items = []
+    for index, options in enumerate(candidates):
+        start, end = change_points[index], change_points[index + 1]
+        need = needs[index]
+
+        # 时长够用的候选优先；首选不够就顺着得分往下找，全都不够才循环填充
+        clip, score = options[0]
+        looped = clip.duration < need
+        if looped:
+            for candidate, candidate_score in options[1:]:
+                if candidate.duration >= need:
+                    print(
+                        f"  格 {index + 1}/{total}: 首选 clip {clip.clip_id} 仅 {clip.duration:.1f}s"
+                        f" < 需 {need:.1f}s，改用次选 clip {candidate.clip_id}"
+                    )
+                    clip, score, looped = candidate, candidate_score, False
+                    break
+
+        dst = clip_cache_path(clip_cache_dir, clip, need, stage_size, fps)
+        cut_clip(clip, dst, need, stage_size, fps)
+        note = "，循环填充" if looped else ""
+        print(
+            f"  格 {index + 1}/{total}: {start:.2f}-{end:.2f}s ← clip {clip.clip_id}"
+            f"（得分 {score:.3f}，{clip.content or '-'}，源 {clip.duration:.1f}s{note}）"
+        )
+        media_items.append(
+            MediaItem(path=dst, media_type=MediaType.VIDEO, name=f"clip_{clip.clip_id}")
+        )
+    return media_items
 
 
 def _filter_by_min_interval(points, min_interval):
@@ -85,18 +153,21 @@ def create_slideshow(media_items, audio_path, output_path,
                      stage_size=(1280, 720), fps=30, audio_duration=0,
                      animation_config=None, random_animation=False,
                      subtitle_path=None, subtitle_options=None,
-                     encoder=DEFAULT_VIDEO["encoder"], preset=DEFAULT_PRESET,
-                     bitrate=DEFAULT_VIDEO["bitrate"],
+                     encoder=DEFAULT_CONFIG["encoder"], preset=DEFAULT_PRESET,
+                     bitrate=DEFAULT_CONFIG["bitrate"],
                      layout_name="fullscreen", layout_options=None,
                      backend="frame",
                      switch_mode="paragraph", script_text=None, min_switch_chars=0,
                      script_srt_path=None,
-                     min_pause=0.70, noise_threshold=-35.0, min_interval=5.0):
+                     min_pause=0.70, noise_threshold=-35.0, min_interval=5.0,
+                     media_type="dir", clip_db=None,
+                     clip_model=DEFAULT_MEDIA_DATABASE["model"],
+                     clip_cache_dir=DEFAULT_MEDIA_DATABASE["cache_dir"]):
     """
     创建新版 MoviePy 的混合媒体轮播视频
 
     参数说明:
-        media_items (list): MediaItem 媒体项目列表
+        media_items (list): MediaItem 媒体项目列表（media.type=database 时可为空）
         audio_path (str): 音频文件路径
         output_path (str): 输出视频文件路径
         transition_duration (int): 过渡效果时长（秒）
@@ -117,6 +188,10 @@ def create_slideshow(media_items, audio_path, output_path,
         min_pause (float): 停顿时长下限（秒）。silence 模式据此找停顿；paragraph 模式要求段末落在这么长的停顿上
         noise_threshold (float): 判静音的阈值（dB），两种模式的静音检测都用它
         min_interval (float): 相邻切换点的最小间隔（秒），两种模式都生效
+        media_type (str): 素材类型。"dir"=本地素材目录轮播（默认）；"database"=semantic-video 切片库
+        clip_db (str): semantic-video 的 SQLite 路径（media.type=database 时必填）
+        clip_model (str): 向量模型名称或本地路径
+        clip_cache_dir (str): 截取片段与向量缓存目录
 
     内部实现适配 v2.x API
     """
@@ -182,10 +257,32 @@ def create_slideshow(media_items, audio_path, output_path,
     else:
         raise ValueError("switch_mode='paragraph' 需要提供原文稿（script_text）")
 
-    n_media = len(media_items)
-
     print(f"切换点数量: {len(switch_points)}")
     change_points = [0.0] + switch_points + [audio_duration]
+
+    # ---- 背景来源：semantic-video 切片（每格一个切片，覆盖 media_items）----
+    if media_type == "database":
+        if backend == "ffmpeg":
+            raise ValueError(
+                "media.type=database 需要 backend: frame（ffmpeg 滤镜链后端只支持图片轮播）"
+            )
+        if layout_name != "fullscreen":
+            print(f"提示: 切片背景按 fullscreen 铺满渲染，layout={layout_name} 的参数不生效")
+        if subtitle_cues is None:
+            cue_path = script_srt_path or subtitle_path
+            subtitle_cues = load_subtitles(cue_path) if cue_path else []
+        media_items = _build_clip_media_items(
+            change_points,
+            subtitle_cues,
+            clip_db,
+            clip_model,
+            clip_cache_dir,
+            stage_size,
+            fps,
+            transition_duration,
+        )
+
+    n_media = len(media_items)
     controller = SlideshowController(media_items, change_points)
     print("轮播切换顺序:")
     for i in range(len(change_points) - 1):
@@ -314,7 +411,7 @@ def main(argv=None):
     except RuntimeError as exc:
         print(f"错误: {exc}")
         raise SystemExit(1)
-    video_cfg, media_cfg, sub_cfg = CFG["video"], CFG["media"], CFG["subtitle"]
+    media_cfg, sub_cfg = CFG["media"], CFG["subtitle"]
 
     parser = argparse.ArgumentParser(
         description='生成图片和视频混合轮播视频（默认值来自 config.yaml）',
@@ -347,46 +444,42 @@ def main(argv=None):
     )
 
     parser.add_argument('--media', '-m', default=None,
-                        help='混合媒体目录（图片+视频放一起）；设置后忽略 --images/--videos'
+                        help='素材目录（图片与视频混放）'
                              f' (config.yaml: media.dir = {media_cfg["dir"]})')
-    parser.add_argument('--images', '-i', default=None,
-                        help=f'图片目录 (config.yaml: media.images = {media_cfg["images"]})')
-    parser.add_argument('--videos', '-v', default=None,
-                        help=f'视频目录 (config.yaml: media.videos = {media_cfg["videos"]})')
     parser.add_argument('--audio', '-a', default=None,
                         help='音频文件，或存放音频的目录 (config.yaml: '
                              f'media.audio = {media_cfg["audio"]})')
     parser.add_argument('--output', '-o', default=media_cfg["output"],
                         help=f'输出视频文件路径 (config.yaml: {media_cfg["output"]})')
-    parser.add_argument('--size', '-s', default=video_cfg["size"],
+    parser.add_argument('--size', '-s', default=CFG["size"],
                         help='视频尺寸，支持预设名称(如 HD_720P)或格式 WIDTHxHEIGHT'
-                             f' (config.yaml: {video_cfg["size"]})')
-    parser.add_argument('--fps', '-f', type=int, default=int(video_cfg["fps"]),
-                        help=f'视频帧率 (config.yaml: {video_cfg["fps"]})')
-    parser.add_argument('--duration', default=video_cfg["duration"],
+                             f' (config.yaml: {CFG["size"]})')
+    parser.add_argument('--fps', '-f', type=int, default=int(CFG["fps"]),
+                        help=f'视频帧率 (config.yaml: {CFG["fps"]})')
+    parser.add_argument('--duration', default=CFG["duration"],
                         help='输出时长，可精确到毫秒：180 | 180.5 | 180s | 3m | 3:00 | 00:03:00.250'
-                             f' (config.yaml: video.duration = {video_cfg["duration"]})')
-    parser.add_argument('--transition', '-t', type=float, default=float(video_cfg["transition"]),
-                        help=f'过渡效果时长（秒） (config.yaml: {video_cfg["transition"]})')
+                             f' (config.yaml: duration = {CFG["duration"]})')
+    parser.add_argument('--transition', '-t', type=float, default=float(CFG["transition"]),
+                        help=f'过渡效果时长（秒） (config.yaml: {CFG["transition"]})')
     parser.add_argument('--animation', dest='animation', action='store_true',
-                        default=bool(video_cfg["animation"]),
+                        default=bool(CFG["animation"]),
                         help='为图片启用随机缩放/平移动画（会降低编码速度）')
     parser.add_argument('--no-animation', dest='animation', action='store_false',
                         help='不启用动画效果')
-    parser.add_argument('--layout', default=video_cfg["layout"],
+    parser.add_argument('--layout', default=CFG["layout"],
                         help='画面布局组件：fullscreen | card | hero'
-                             f' (config.yaml: video.layout = {video_cfg["layout"]})')
-    parser.add_argument('--encoder', default=video_cfg["encoder"],
+                             f' (config.yaml: layout = {CFG["layout"]})')
+    parser.add_argument('--encoder', default=CFG["encoder"],
                         help='视频编码器: libx264 | h264_videotoolbox | h264_nvenc | ... | auto'
-                             f' (config.yaml: {video_cfg["encoder"]})')
-    parser.add_argument('--preset', default=video_cfg["preset"],
+                             f' (config.yaml: {CFG["encoder"]})')
+    parser.add_argument('--preset', default=CFG["preset"],
                         help='libx264 编码预设，越快画质略降'
-                             f' (config.yaml: {video_cfg["preset"]})')
-    parser.add_argument('--bitrate', default=video_cfg["bitrate"],
-                        help=f'视频码率 (config.yaml: {video_cfg["bitrate"]}；硬件编码器建议适当调高)')
-    parser.add_argument('--backend', default=video_cfg.get("backend", "frame"),
+                             f' (config.yaml: {CFG["preset"]})')
+    parser.add_argument('--bitrate', default=CFG["bitrate"],
+                        help=f'视频码率 (config.yaml: {CFG["bitrate"]}；硬件编码器建议适当调高)')
+    parser.add_argument('--backend', default=CFG.get("backend", "frame"),
                         help='渲染后端: frame（MoviePy 逐帧，支持视频/动画）| ffmpeg（滤镜链，仅图片，更快）'
-                             f' (config.yaml: video.backend = {video_cfg.get("backend", "frame")})')
+                             f' (config.yaml: backend = {CFG.get("backend", "frame")})')
     parser.add_argument('--subtitles', dest='subtitles', default=sub_cfg["path"],
                         help='字幕文件路径 (默认: 自动查找与音频同名的 .srt)')
     parser.add_argument('--no-subtitles', dest='subtitles_enabled', action='store_false',
@@ -407,54 +500,59 @@ def main(argv=None):
         print_available_sizes()
         raise SystemExit(0)
 
-    # ---- 媒体目录：--media（混合目录）优先，其次 --images/--videos，最后 config.yaml ----
-    MEDIA_DIR = args.media or media_cfg["dir"]
-    if MEDIA_DIR:
-        if not os.path.isdir(MEDIA_DIR):
-            print(f"错误: 媒体目录不存在: {MEDIA_DIR}")
-            raise SystemExit(1)
-        media_items = get_media_paths(MEDIA_DIR)
-        if not media_items:
-            print(f"错误: 未在目录 `{MEDIA_DIR}` 中找到媒体文件，请检查路径。")
-            raise SystemExit(1)
-        IMAGE_DIR = MEDIA_DIR
-        print(f"从 {MEDIA_DIR} 加载了 {len(media_items)} 个媒体文件")
+    # ---- 素材类型：dir=本地素材目录轮播（默认）| database=semantic-video 切片库 ----
+    MEDIA_TYPE = str(media_cfg.get("type") or "dir").lower()
+    if MEDIA_TYPE not in ("dir", "database"):
+        print(f"错误: 未知素材类型 `{MEDIA_TYPE}`（可用: dir, database）")
+        raise SystemExit(1)
 
+    # 切片库配置（media.type=database 时使用）
+    database_user = {k: v for k, v in (media_cfg.get("database") or {}).items() if v is not None}
+    DATABASE_CFG = merge_config(DEFAULT_MEDIA_DATABASE, database_user)
+
+    media_items = []
+    IMAGE_DIR = None
+    if MEDIA_TYPE == "database":
+        if not DATABASE_CFG.get("db"):
+            print("错误: media.type=database 但未配置切片库路径（config.yaml 的 media.database.db）。")
+            raise SystemExit(1)
+        if args.backend != "frame":
+            print("错误: media.type=database 需要 --backend frame（ffmpeg 滤镜链只支持图片轮播）。")
+            raise SystemExit(1)
+        print("素材类型: database（semantic-video 切片库），跳过本地素材目录")
     else:
-        IMAGE_DIR = args.images or media_cfg["images"]
-        if args.images and not os.path.isdir(IMAGE_DIR):
-            print(f"错误: 图片目录不存在: {IMAGE_DIR}")
+        # ---- 素材目录：--media 优先，其次 config.yaml 的 media.dir ----
+        MEDIA_DIR = args.media or media_cfg["dir"]
+        if not MEDIA_DIR:
+            print("错误: 未配置素材目录（config.yaml 的 media.dir），或用 --media 指定。")
+            raise SystemExit(1)
+        if not os.path.isdir(MEDIA_DIR):
+            print(f"错误: 素材目录不存在: {MEDIA_DIR}")
             raise SystemExit(1)
 
-        media_items = get_media_paths(IMAGE_DIR)
+        IMAGE_DIR = MEDIA_DIR
+        media_items = get_media_paths(MEDIA_DIR)
 
-        # 默认目录不存在或还是空的时，回退到旧目录（避免刚建的空 assets/images 把流程挡死）
-        if not media_items and not args.images:
+        # 默认目录不存在或还是空的时，回退到旧目录（避免刚建的空目录把流程挡死）
+        if not media_items and not args.media:
             for legacy_dir in LEGACY_MEDIA_DIRS:
-                if os.path.abspath(legacy_dir) == os.path.abspath(IMAGE_DIR):
+                if os.path.abspath(legacy_dir) == os.path.abspath(MEDIA_DIR):
                     continue
                 legacy_items = get_media_paths(legacy_dir)
                 if legacy_items:
-                    print(f"提示: `{IMAGE_DIR}` 中没有媒体文件，改用旧目录 `{legacy_dir}/`"
-                          f"（建议迁移，或在 config.yaml 设置 media.images: {legacy_dir}）")
+                    print(f"提示: `{MEDIA_DIR}` 中没有媒体文件，改用旧目录 `{legacy_dir}/`"
+                          f"（建议迁移，或在 config.yaml 设置 media.dir: {legacy_dir}）")
                     IMAGE_DIR, media_items = legacy_dir, legacy_items
                     break
 
         if not media_items:
-            print(f"错误: 目录 `{IMAGE_DIR}` 中没有可用的媒体文件。")
-            print("      请把图片放入该目录，或在 config.yaml 中设置 media.images。")
+            print(f"错误: 目录 `{MEDIA_DIR}` 中没有可用的媒体文件。")
+            print("      请把图片/视频放入该目录，或在 config.yaml 中设置 media.dir。")
             raise SystemExit(1)
 
-        print(f"从 {IMAGE_DIR} 加载了 {len([m for m in media_items if m.is_image])} 张图片")
-
-        VIDEO_DIR = args.videos or media_cfg["videos"]
-        if VIDEO_DIR:
-            if not os.path.isdir(VIDEO_DIR):
-                print(f"错误: 视频目录不存在: {VIDEO_DIR}")
-                raise SystemExit(1)
-            videos = get_media_paths(VIDEO_DIR)
-            media_items = sorted(media_items + videos, key=lambda item: item.name)
-            print(f"从 {VIDEO_DIR} 加载了 {len([m for m in videos if m.is_video])} 个视频")
+        image_count = len([m for m in media_items if m.is_image])
+        video_count = len([m for m in media_items if m.is_video])
+        print(f"从 {MEDIA_DIR} 加载了 {image_count} 张图片、{video_count} 个视频")
 
     # ---- 剔除损坏/未下载完的图片，避免 ImageClip 解码时抛 InvalidDataError 中断渲染 ----
     media_items, bad_images = filter_unreadable_images(media_items)
@@ -482,9 +580,9 @@ def main(argv=None):
         print(f"      请先运行 scripts/cp-audio.sh 从 CosyVoice 同步，或用 --audio 指定。")
         raise SystemExit(1)
 
-    # 切图机制：video.switch.mode = paragraph（原文稿段落）| silence（音频静音）
-    switch_user = {k: v for k, v in (video_cfg.get("switch") or {}).items() if v is not None}
-    SWITCH_CFG = merge_config(DEFAULT_VIDEO["switch"], switch_user)
+    # 切图机制：switch.mode = paragraph（原文稿段落）| silence（音频静音）
+    switch_user = {k: v for k, v in (CFG.get("switch") or {}).items() if v is not None}
+    SWITCH_CFG = merge_config(DEFAULT_CONFIG["switch"], switch_user)
     SWITCH_MODE = str(SWITCH_CFG.get("mode") or "paragraph").lower()
     if SWITCH_MODE not in ("paragraph", "silence"):
         print(f"错误: 未知切图机制 `{SWITCH_MODE}`（可用: paragraph, silence）")
@@ -505,7 +603,7 @@ def main(argv=None):
         if not SCRIPT_TEXT:
             print("错误: 未找到原文稿（切图机制为 paragraph）。")
             print("      请先运行 scripts/cp-audio.sh（会同步 <音频名>.txt），"
-                  "或在 config.yaml 把 video.switch.mode 改成 silence。")
+                  "或在 config.yaml 把 switch.mode 改成 silence。")
             raise SystemExit(1)
         print(f"原文稿: {SCRIPT_PATH}")
 
@@ -524,6 +622,13 @@ def main(argv=None):
             print(f"错误: 字幕文件不存在: {SUBTITLE_PATH}")
             raise SystemExit(1)
 
+    # 字幕路径：切片背景用它收集每格文字（与是否烧录字幕无关）
+    CUES_PATH = SWITCH_SRT or SUBTITLE_PATH or find_subtitle_path(AUDIO_PATH)
+    if MEDIA_TYPE == "database" and not CUES_PATH:
+        print("错误: media.type=database 需要字幕文件：格子文字来自字幕。")
+        print("      请先运行 scripts/cp-audio.sh（会同步 <音频名>.srt），或用 --subtitles 指定。")
+        raise SystemExit(1)
+
     # 字幕样式：config.yaml 提供全部参数，命令行可覆盖其中三项
     SUBTITLE_OPTIONS = subtitle_options(CFG)
     SUBTITLE_OPTIONS.update(
@@ -532,12 +637,12 @@ def main(argv=None):
         bottom_ratio=args.subtitle_bottom,
     )
 
-    # 画面布局组件：config.yaml 的 video.layout 选择，命令行可覆盖
-    LAYOUT_NAME = args.layout or video_cfg.get("layout", "fullscreen")
+    # 画面布局组件：config.yaml 的 layout 选择，命令行可覆盖
+    LAYOUT_NAME = args.layout or CFG.get("layout", "fullscreen")
     if get_layout(LAYOUT_NAME) is None:
         print(f"错误: 未知布局 `{LAYOUT_NAME}`（可用: {', '.join(list_layouts())}）")
         raise SystemExit(1)
-    LAYOUT_OPTIONS = dict(CFG.get("layout", {}).get(LAYOUT_NAME, {}) or {})
+    LAYOUT_OPTIONS = dict(CFG.get("layouts", {}).get(LAYOUT_NAME, {}) or {})
     # card / hero 布局的标题：未显式配置时，自动用音频文件名（去扩展名）
     if LAYOUT_NAME in ("card", "hero") and not LAYOUT_OPTIONS.get("title"):
         LAYOUT_OPTIONS["title"] = os.path.splitext(os.path.basename(AUDIO_PATH))[0]
@@ -564,7 +669,8 @@ def main(argv=None):
 
     print("=" * 60)
     print("视频生成配置:")
-    print(f"  媒体目录: {IMAGE_DIR} ({n_images} 张图片, {n_videos} 个视频)")
+    if IMAGE_DIR:
+        print(f"  媒体目录: {IMAGE_DIR} ({n_images} 张图片, {n_videos} 个视频)")
     print(f"  音频文件: {AUDIO_PATH}")
     print(f"  输出文件: {args.output}")
     print(f"  视频尺寸: {STAGE_SIZE[0]} x {STAGE_SIZE[1]}")
@@ -594,6 +700,10 @@ def main(argv=None):
     print(f"  编码器: {ENCODER}" + (f" (preset={args.preset})" if ENCODER == 'libx264' else ''))
     print(f"  码率: {args.bitrate}")
     print(f"  渲染后端: {args.backend}")
+    if MEDIA_TYPE == "database":
+        print(f"  素材类型: database（切片库 {DATABASE_CFG['db']}，模型 {DATABASE_CFG['model']}）")
+    else:
+        print("  素材类型: dir（本地素材轮播）")
     if SWITCH_MODE == "silence":
         print("  切换时机: 音频静音（停顿处切）")
     else:
@@ -627,7 +737,11 @@ def main(argv=None):
         backend=args.backend,
         switch_mode=SWITCH_MODE,
         script_text=SCRIPT_TEXT,
-        script_srt_path=SWITCH_SRT,
+        script_srt_path=CUES_PATH,
+        media_type=MEDIA_TYPE,
+        clip_db=DATABASE_CFG["db"],
+        clip_model=DATABASE_CFG["model"],
+        clip_cache_dir=DATABASE_CFG["cache_dir"],
         **SWITCH_OPTIONS,
     )
 

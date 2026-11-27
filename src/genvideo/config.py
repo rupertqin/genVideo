@@ -148,34 +148,36 @@ CONFIG_FILENAME = "config.yaml"
 
 # 内置默认值：config.yaml 里没写的键都会回落到这里
 DEFAULT_CONFIG = {
-    "video": {
-        "size": "HD_720P",
-        "fps": 24,
-        "duration": None,
-        "transition": 1.0,
-        "encoder": "auto",
-        "preset": "veryfast",
-        "bitrate": "5000k",
-        "animation": False,
-        "layout": "fullscreen",
-        "backend": "frame",
-        # 图片切换时机：paragraph=原文稿段落末尾 | silence=音频静音段
-        "switch": {
-            "mode": "paragraph",
-            "min_pause": 0.3,
-            "noise_threshold": -35,
-            "min_interval": 5.0,
-            "min_chars": 40,
-        },
-    },
+    # ---- 素材输入 ----
     "media": {
-        "images": "assets/images",
-        "videos": None,
-        "dir": None,
+        # 素材目录（图片与视频混放，按文件名排序参与轮播）
+        "dir": "assets/images",
         "audio": "assets/audio/audio.wav",
         "output": "output/generated.mp4",
+        # 素材来源：dir=本地图片/视频轮播（默认）| database=semantic-video 切片库
+        "type": "dir",
+        "database": {
+            # semantic-video 的 SQLite（只读）；设为 null 时 media.type=database 会明确报错
+            "db": None,
+            # 向量模型（sentence-transformers 名称或本地路径）
+            "model": "BAAI/bge-small-zh-v1.5",
+            # 截取片段与向量缓存目录（相对项目根目录）
+            "cache_dir": "output/.clips",
+        },
     },
-    "layout": {
+    # ---- 视频输出 ----
+    "size": "HD_720P",
+    "fps": 24,
+    "duration": None,
+    "transition": 1.0,
+    "encoder": "auto",
+    "preset": "veryfast",
+    "bitrate": "5000k",
+    "animation": False,
+    "backend": "frame",
+    # 画面布局：layout 选组件名，layouts 是各组件的参数
+    "layout": "fullscreen",
+    "layouts": {
         "fullscreen": {"position": "center"},
         "card": {
             "inset": 0.07,
@@ -208,6 +210,15 @@ DEFAULT_CONFIG = {
             "title_max_width": 0.8,
         },
     },
+    # 图片切换时机：paragraph=原文稿段落末尾 | silence=音频静音段
+    "switch": {
+        "mode": "paragraph",
+        "min_pause": 0.3,
+        "noise_threshold": -35,
+        "min_interval": 5.0,
+        "min_chars": 40,
+    },
+    # ---- 字幕 ----
     "subtitle": {
         "enabled": True,
         "path": None,
