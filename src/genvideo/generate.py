@@ -7,6 +7,7 @@ from moviepy.video.fx import FadeIn, FadeOut
 import os
 import argparse
 import time
+from typing import List, Optional
 
 from genvideo.utils.audio_utils import (
     get_audio_duration_ffmpeg,
@@ -26,6 +27,7 @@ from genvideo.utils.clip_utils import (
     ClipInfo,
     clip_cache_path,
     cut_clip,
+    cut_clip_from_master,
     load_clips,
     rank_clips,
     segment_texts,
@@ -78,9 +80,12 @@ LEGACY_AUDIO_DIRS = (".", "media")
 
 
 def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache_dir,
-                            stage_size, fps, transition_duration):
+                            stage_size, fps, transition_duration, encoder="auto"):
     """
     每个格子的字幕文字 → 匹配 semantic-video 切片 → 截取成背景视频。
+
+    参数:
+        encoder (str): 切片段编码器；``auto`` 表示探测硬件编码器
 
     返回:
         list[MediaItem]: 与格子一一对应的视频媒体
@@ -104,9 +109,8 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
     candidates = rank_clips(texts, clips, clip_model, cache_path=cache_path, needs=needs)
 
     print("切片匹配:")
-    media_items = []
+    chosen = []
     for index, options in enumerate(candidates):
-        start, end = change_points[index], change_points[index + 1]
         need = needs[index]
 
         # 时长够用的候选优先；首选不够就顺着得分往下找，全都不够才循环填充
@@ -121,16 +125,41 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
                     )
                     clip, score, looped = candidate, candidate_score, False
                     break
+        chosen.append({"clip": clip, "score": score, "need": need, "looped": looped})
 
-        dst = clip_cache_path(clip_cache_dir, clip, need, stage_size, fps)
-        cut_clip(clip, dst, need, stage_size, fps)
-        note = "，循环填充" if looped else ""
+    # 同一 clip 被多个格子选中时只从源视频转码一次（取最长需求作母版），
+    # 其余格子从母版派生——避免反复解码 4K 源，这是切片阶段的主要耗时
+    destinations: List[Optional[str]] = [None] * len(chosen)
+    for clip_id in dict.fromkeys(item["clip"].clip_id for item in chosen):
+        indexes = [i for i, item in enumerate(chosen) if item["clip"].clip_id == clip_id]
+        clip = chosen[indexes[0]]["clip"]
+        master_need = max(chosen[i]["need"] for i in indexes)
+        master = clip_cache_path(clip_cache_dir, clip, master_need, stage_size, fps)
+        cut_clip(clip, master, master_need, stage_size, fps, encoder=encoder)
+        for i in indexes:
+            need = chosen[i]["need"]
+            if abs(need - master_need) < 1e-6:
+                destinations[i] = master
+            else:
+                dst = clip_cache_path(clip_cache_dir, clip, need, stage_size, fps)
+                cut_clip_from_master(master, dst, need, fps)
+                destinations[i] = dst
+
+    media_items = []
+    for index, item in enumerate(chosen):
+        start, end = change_points[index], change_points[index + 1]
+        note = "，循环填充" if item["looped"] else ""
         print(
-            f"  格 {index + 1}/{total}: {start:.2f}-{end:.2f}s ← clip {clip.clip_id}"
-            f"（得分 {score:.3f}，{clip.content or '-'}，源 {clip.duration:.1f}s{note}）"
+            f"  格 {index + 1}/{total}: {start:.2f}-{end:.2f}s ← clip {item['clip'].clip_id}"
+            f"（得分 {item['score']:.3f}，{item['clip'].content or '-'}，"
+            f"源 {item['clip'].duration:.1f}s{note}）"
         )
         media_items.append(
-            MediaItem(path=dst, media_type=MediaType.VIDEO, name=f"clip_{clip.clip_id}")
+            MediaItem(
+                path=destinations[index],
+                media_type=MediaType.VIDEO,
+                name=f"clip_{item['clip'].clip_id}",
+            )
         )
     return media_items
 
@@ -234,11 +263,13 @@ def create_slideshow(media_items, audio_path, output_path,
         subtitle_cues = load_subtitles(cue_path) if cue_path else []
         paragraphs = parse_paragraphs(script_text)
         # 段末须落在 >= min_pause 的停顿上，所以这里同样要检测音频静音区间
+        _t_silence = time.time()
         silences = (
             get_audio_silences(audio_path, min_pause=min_pause, noise_threshold=noise_threshold)
             if min_pause > 0
             else []
         )
+        print(f"[计时] 静音检测: {time.time() - _t_silence:.1f}s")
         switch_points = paragraph_switch_points(
             paragraphs,
             subtitle_cues,
@@ -262,15 +293,16 @@ def create_slideshow(media_items, audio_path, output_path,
 
     # ---- 背景来源：semantic-video 切片（每格一个切片，覆盖 media_items）----
     if media_type == "database":
-        if backend == "ffmpeg":
-            raise ValueError(
-                "media.type=database 需要 backend: frame（ffmpeg 滤镜链后端只支持图片轮播）"
-            )
+        # 切片背景固定走 ffmpeg 滤镜链（逐帧合成在 1080p 下慢一个数量级）
+        if backend != "ffmpeg":
+            print("提示: 切片背景固定用 ffmpeg 滤镜链渲染，忽略 backend 参数")
+            backend = "ffmpeg"
         if layout_name != "fullscreen":
             print(f"提示: 切片背景按 fullscreen 铺满渲染，layout={layout_name} 的参数不生效")
         if subtitle_cues is None:
             cue_path = script_srt_path or subtitle_path
             subtitle_cues = load_subtitles(cue_path) if cue_path else []
+        _t_clip = time.time()
         media_items = _build_clip_media_items(
             change_points,
             subtitle_cues,
@@ -280,7 +312,9 @@ def create_slideshow(media_items, audio_path, output_path,
             stage_size,
             fps,
             transition_duration,
+            encoder=encoder,
         )
+        print(f"[计时] 切片截取: {time.time() - _t_clip:.1f}s")
 
     n_media = len(media_items)
     controller = SlideshowController(media_items, change_points)
@@ -295,8 +329,13 @@ def create_slideshow(media_items, audio_path, output_path,
     if n_media < len(change_points) - 1:
         print(f"媒体数量 ({n_media}) 少于切换点数量 ({len(change_points)-1})，将循环使用媒体以覆盖所有切换点。")
 
-    # ---- ffmpeg 滤镜链后端：缩放/字幕/转场全部下推到 ffmpeg（仅图片轮播）----
+    # ---- ffmpeg 滤镜链后端：缩放/字幕/转场全部下推到 ffmpeg ----
     if backend == "ffmpeg":
+        if media_type != "database" and any(item.media_type == MediaType.VIDEO for item in media_items):
+            raise ValueError(
+                "ffmpeg 后端只支持图片轮播；本地素材含视频时请用 backend: frame。"
+            )
+        _t_render = time.time()
         render_slideshow_ffmpeg(
             media_items=media_items,
             change_points=change_points,
@@ -313,6 +352,7 @@ def create_slideshow(media_items, audio_path, output_path,
             layout_name=layout_name,
             layout_options=layout_options,
         )
+        print(f"[计时] 渲染: {time.time() - _t_render:.1f}s")
         print(f"视频生成成功: {output_path}")
         return
 
@@ -516,9 +556,9 @@ def main(argv=None):
         if not DATABASE_CFG.get("db"):
             print("错误: media.type=database 但未配置切片库路径（config.yaml 的 media.database.db）。")
             raise SystemExit(1)
-        if args.backend != "frame":
-            print("错误: media.type=database 需要 --backend frame（ffmpeg 滤镜链只支持图片轮播）。")
-            raise SystemExit(1)
+        if args.backend != "ffmpeg":
+            print("提示: media.type=database 固定用 ffmpeg 滤镜链渲染，忽略 --backend。")
+            args.backend = "ffmpeg"
         print("素材类型: database（semantic-video 切片库），跳过本地素材目录")
     else:
         # ---- 素材目录：--media 优先，其次 config.yaml 的 media.dir ----

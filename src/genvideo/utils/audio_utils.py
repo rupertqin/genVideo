@@ -2,8 +2,18 @@
 音频处理工具模块
 提供音频时长获取和停顿点检测功能
 """
+import re
+import subprocess
+
 import av
 import numpy as np
+
+# silencedetect 的输出行样例：
+#   [silencedetect @ 0x...] silence_start: 1.234
+#   [silencedetect @ 0x...] silence_end: 2.345 | silence_duration: 1.111
+_SILENCE_END_RE = re.compile(
+    r"silence_end:\s*(-?\d+(?:\.\d+)?)\s*\|\s*silence_duration:\s*(\d+(?:\.\d+)?)"
+)
 
 
 def get_audio_duration_ffmpeg(audio_path):
@@ -33,9 +43,87 @@ def get_audio_duration_ffmpeg(audio_path):
         raise RuntimeError(f"无法获取音频时长（PyAV）：{e}")
 
 
+def _ffmpeg_exe():
+    """优先用 imageio-ffmpeg 自带的 ffmpeg"""
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
+
+
+def _parse_silencedetect(stderr, min_pause):
+    """
+    解析 ffmpeg silencedetect 的输出，返回 [(静音开始时间, 静音时长)]。
+
+    ``silence_end`` 行给的是结束时间与时长，开始时间按 结束 - 时长 反推。
+
+    结尾处的静音没有 ``silence_end``（文件直接结束），时长未知，这里跳过——
+    段落切换只需要「落在段末的那段停顿」，尾部静音不会成为切换点。
+    """
+    silences = []
+    for line in (stderr or "").splitlines():
+        match = _SILENCE_END_RE.search(line)
+        if not match:
+            continue
+        end = float(match.group(1))
+        duration = float(match.group(2))
+        if duration >= min_pause:
+            silences.append((end - duration, duration))
+    return silences
+
+
+def _get_audio_silences_ffmpeg(audio_path, min_pause, noise_threshold):
+    """
+    用 ffmpeg 的 silencedetect 滤镜检测静音区间（只解码一次，比逐帧算 RMS 快很多）。
+
+    返回:
+        list[tuple[float, float]]: [(静音开始时间, 静音时长)]
+
+    异常:
+        RuntimeError: ffmpeg 执行失败（调用方会回退 PyAV 实现）
+    """
+    command = [
+        _ffmpeg_exe(), "-hide_banner", "-nostats", "-loglevel", "info",
+        "-i", audio_path,
+        "-af", f"silencedetect=noise={noise_threshold}dB:d={min_pause}",
+        "-f", "null", "-",
+    ]
+    process = subprocess.run(command, capture_output=True, text=True)
+    if process.returncode != 0:
+        detail = (process.stderr or "").strip().splitlines()
+        tail = " / ".join(detail[-3:]) if detail else "无输出"
+        raise RuntimeError(tail)
+    return _parse_silencedetect(process.stderr, min_pause)
+
+
 def get_audio_silences(audio_path, min_pause=0.5, noise_threshold=-35.0):
     """
-    使用 PyAV 检测音频静音区间，返回 (开始时间, 时长) 列表。
+    检测音频静音区间，返回 (开始时间, 时长) 列表。
+    只有停顿时长 >= min_pause 才计入。
+
+    实现：优先用 ffmpeg 的 silencedetect 滤镜（一次解码、无可调参数），
+    ffmpeg 不可用/执行失败时回退到 PyAV 逐帧 RMS 判定。
+
+    参数:
+        audio_path (str): 音频文件路径
+        min_pause (float): 最小停顿时长（秒）
+        noise_threshold (float): 噪音阈值（dB），默认 -35dB
+
+    返回:
+        list[tuple[float, float]]: [(静音开始时间, 静音时长)]，单位：秒
+    """
+    try:
+        return _get_audio_silences_ffmpeg(audio_path, min_pause, noise_threshold)
+    except Exception as e:
+        print(f"警告：ffmpeg 静音检测失败，回退 PyAV：{e}")
+    return _get_audio_silences_pyav(audio_path, min_pause, noise_threshold)
+
+
+def _get_audio_silences_pyav(audio_path, min_pause=0.5, noise_threshold=-35.0):
+    """
+    使用 PyAV 逐帧 RMS 检测静音区间（ffmpeg 不可用时的回退实现）。
     只有停顿时长 >= min_pause 才计入。
 
     参数:
@@ -124,7 +212,7 @@ def get_audio_silences(audio_path, min_pause=0.5, noise_threshold=-35.0):
 
 def get_audio_pauses(audio_path, min_pause=0.5, noise_threshold=-35.0, min_interval=5.0):
     """
-    使用 PyAV 检测音频静音区间，返回停顿时间点集合。
+    检测音频静音区间，返回停顿时间点集合。
     只有停顿时长 >= min_pause 才计入。
     过滤掉间隔小于 min_interval 的停顿点。
 

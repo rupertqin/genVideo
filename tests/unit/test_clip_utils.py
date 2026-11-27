@@ -13,6 +13,7 @@ from genvideo.utils.clip_utils import (
     ClipInfo,
     clip_cache_path,
     cut_clip,
+    cut_clip_from_master,
     load_clips,
     match_clips,
     rank_clips,
@@ -315,13 +316,44 @@ class TestCutClip:
                             lambda cmd, **kw: calls.append(cmd) or type("R", (), {"returncode": 0, "stderr": ""})())
 
         dst = str(tmp_path / "out.mp4")
-        cut_clip(self._clip(20.0), dst, duration=5.0, stage_size=(320, 180), fps=10, ffmpeg="ffmpeg")
+        cut_clip(self._clip(20.0), dst, duration=5.0, stage_size=(320, 180), fps=10,
+                 ffmpeg="ffmpeg", encoder="libx264")
 
         assert len(calls) == 1
         command = " ".join(calls[0])
         assert "-map 0:v:0" in command
         assert "-sn" in command and "-dn" in command and "-an" in command
         assert "scale=320:180:force_original_aspect_ratio=increase,crop=320:180" in command
+        assert "-t 5.000" in command
+
+    def test_hardware_encoder_replaces_libx264(self, tmp_path, monkeypatch):
+        """显式指定硬件编码器时不再用 libx264 veryfast"""
+        calls = []
+        monkeypatch.setattr(clip_utils.subprocess, "run",
+                            lambda cmd, **kw: calls.append(cmd) or type("R", (), {"returncode": 0, "stderr": ""})())
+
+        cut_clip(self._clip(20.0), str(tmp_path / "out.mp4"), 5.0, (320, 180), 10,
+                 ffmpeg="ffmpeg", encoder="h264_videotoolbox")
+
+        command = " ".join(calls[0])
+        assert "-c:v h264_videotoolbox" in command
+        assert "libx264" not in command
+        assert "-preset" not in command
+
+    def test_matching_source_copies_stream(self, tmp_path, monkeypatch):
+        """源已是目标分辨率/帧率：直接复制码流，不做缩放转码"""
+        calls = []
+        monkeypatch.setattr(clip_utils.subprocess, "run",
+                            lambda cmd, **kw: calls.append(cmd) or type("R", (), {"returncode": 0, "stderr": ""})())
+        monkeypatch.setattr(clip_utils, "_matches_stage", lambda path, size, fps: True)
+
+        cut_clip(self._clip(20.0), str(tmp_path / "out.mp4"), 5.0, (320, 180), 10,
+                 ffmpeg="ffmpeg", encoder="libx264")
+
+        assert len(calls) == 1
+        command = " ".join(calls[0])
+        assert "-c copy" in command
+        assert "-vf" not in command and "scale=" not in command
         assert "-t 5.000" in command
 
     def test_short_clip_loops_via_concat(self, tmp_path, monkeypatch):
@@ -331,7 +363,8 @@ class TestCutClip:
                             lambda cmd, **kw: calls.append(cmd) or type("R", (), {"returncode": 0, "stderr": ""})())
 
         dst = str(tmp_path / "out.mp4")
-        cut_clip(self._clip(2.0), dst, duration=6.0, stage_size=(320, 180), fps=10, ffmpeg="ffmpeg")
+        cut_clip(self._clip(2.0), dst, duration=6.0, stage_size=(320, 180), fps=10,
+                 ffmpeg="ffmpeg", encoder="libx264")
 
         assert len(calls) == 2
         assert "concat" in calls[1]
@@ -355,7 +388,37 @@ class TestCutClip:
         )
 
         with pytest.raises(RuntimeError, match="截取切片失败"):
-            cut_clip(self._clip(20.0), str(tmp_path / "o.mp4"), 5.0, (320, 180), 10, ffmpeg="ffmpeg")
+            cut_clip(self._clip(20.0), str(tmp_path / "o.mp4"), 5.0, (320, 180), 10,
+                     ffmpeg="ffmpeg", encoder="libx264")
+
+
+class TestCutClipFromMaster:
+    """cut_clip_from_master：从母版派生短片段（不再解码源片、不做缩放）"""
+
+    def test_cuts_from_master_without_scaling(self, tmp_path, monkeypatch):
+        calls = []
+        monkeypatch.setattr(clip_utils.subprocess, "run",
+                            lambda cmd, **kw: calls.append(cmd) or type("R", (), {"returncode": 0, "stderr": ""})())
+
+        master = str(tmp_path / "master.mp4")
+        dst = str(tmp_path / "out.mp4")
+        cut_clip_from_master(master, dst, duration=5.0, fps=24, ffmpeg="ffmpeg")
+
+        assert len(calls) == 1
+        command = " ".join(calls[0])
+        assert master in command
+        assert "-vf" not in command and "scale=" not in command
+        assert "-t 5.000" in command
+        assert "-an" in command
+
+    def test_existing_file_is_reused(self, tmp_path, monkeypatch):
+        dst = tmp_path / "out.mp4"
+        dst.write_bytes(b"x")
+        monkeypatch.setattr(clip_utils.subprocess, "run",
+                            lambda *a, **k: pytest.fail("不应调用 ffmpeg"))
+
+        result = cut_clip_from_master(str(tmp_path / "master.mp4"), str(dst), 5.0, 24)
+        assert result == str(dst)
 
 
 class TestClipCachePath:
@@ -366,3 +429,10 @@ class TestClipCachePath:
         path = clip_cache_path(str(tmp_path), TestCutClip._clip(9.0), 5.0, (320, 180), 24)
 
         assert path.endswith("1-0_120.00_129.00_5.00_320x180_24.mp4")
+
+    def test_name_has_version_prefix(self, tmp_path):
+        """带缓存版本前缀：编码参数变化后旧片不会被误用"""
+        path = clip_cache_path(str(tmp_path), TestCutClip._clip(9.0), 5.0, (320, 180), 24)
+
+        assert clip_utils.CLIP_CACHE_VERSION in path
+        assert f"/{clip_utils.CLIP_CACHE_VERSION}_" in path

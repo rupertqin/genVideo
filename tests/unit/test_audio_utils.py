@@ -2,13 +2,14 @@
 audio_utils.py 模块的单元测试
 """
 import pytest
-import tempfile
-import numpy as np
-import av
-import os
 from unittest.mock import patch, MagicMock
 
-from genvideo.utils.audio_utils import get_audio_duration_ffmpeg, get_audio_pauses
+from genvideo.utils import audio_utils
+from genvideo.utils.audio_utils import (
+    get_audio_duration_ffmpeg,
+    get_audio_pauses,
+    get_audio_silences,
+)
 
 
 class TestGetAudioDuration:
@@ -56,153 +57,110 @@ class TestGetAudioDuration:
             get_audio_duration_ffmpeg("test.wav")
 
 
+class TestGetAudioSilences:
+    """get_audio_silences：走 ffmpeg silencedetect，失败回退 PyAV"""
+
+    # 真实 ffmpeg 的日志形态：silence_start 单独一行，silence_end 带 duration
+    STDERR = """\
+Input #0, wav, from 'a.wav':
+  Duration: 00:00:10.00, bitrate: 705 kb/s
+[silencedetect @ 0x7f01] silence_start: 1.2
+[silencedetect @ 0x7f01] silence_end: 2.9 | silence_duration: 1.7
+[silencedetect @ 0x7f01] silence_start: 5.0
+[silencedetect @ 0x7f01] silence_end: 5.1 | silence_duration: 0.1
+[silencedetect @ 0x7f01] silence_start: 9.5
+"""
+
+    @staticmethod
+    def _mock_run(monkeypatch, stderr, returncode=0):
+        """接管 subprocess.run，记录命令并返回伪造的进程结果"""
+        calls = []
+        monkeypatch.setattr(
+            audio_utils.subprocess,
+            "run",
+            lambda cmd, **kw: calls.append(cmd) or type(
+                "R", (), {"returncode": returncode, "stderr": stderr}
+            )(),
+        )
+        return calls
+
+    def test_parses_silences_and_drops_short_ones(self, monkeypatch):
+        """解析 silence_end/duration；短于 min_pause 的停顿与尾部静音都被丢弃"""
+        calls = self._mock_run(monkeypatch, self.STDERR)
+
+        silences = get_audio_silences("a.wav", min_pause=0.5, noise_threshold=-35.0)
+
+        assert len(silences) == 1
+        start, duration = silences[0]
+        assert start == pytest.approx(1.2)
+        assert duration == pytest.approx(1.7)
+
+        command = " ".join(calls[0])
+        assert "silencedetect=noise=-35.0dB:d=0.5" in command
+        assert "a.wav" in command
+
+    def test_min_pause_is_passed_to_filter(self, monkeypatch):
+        """min_pause 与阈值都体现在滤镜参数里"""
+        calls = self._mock_run(monkeypatch, "")
+
+        assert get_audio_silences("a.wav", min_pause=0.3, noise_threshold=-30.0) == []
+        assert "silencedetect=noise=-30.0dB:d=0.3" in " ".join(calls[0])
+
+    def test_empty_output_returns_empty_list(self, monkeypatch):
+        """没有静音时返回空列表"""
+        self._mock_run(monkeypatch, "Input #0, wav, from 'a.wav':\n")
+        assert get_audio_silences("a.wav") == []
+
+    def test_falls_back_to_pyav_when_ffmpeg_fails(self, monkeypatch):
+        """ffmpeg 执行失败时回退 PyAV 实现，返回契约不变"""
+        self._mock_run(monkeypatch, "boom: no such file", returncode=1)
+        used = []
+        monkeypatch.setattr(
+            audio_utils,
+            "_get_audio_silences_pyav",
+            lambda path, min_pause, noise_threshold: used.append(path) or [(3.0, 1.0)],
+        )
+
+        silences = get_audio_silences("a.wav", min_pause=0.5, noise_threshold=-35.0)
+
+        assert silences == [(3.0, 1.0)]
+        assert used == ["a.wav"]
+
+
+class TestGetAudioSilencesPyav:
+    """PyAV 回退实现：只在 ffmpeg 不可用时使用"""
+
+    def test_error_returns_empty_and_warns(self, monkeypatch, capsys):
+        """解码异常时返回空列表并打印警告，不向上抛"""
+        monkeypatch.setattr(audio_utils.av, "open", MagicMock(side_effect=Exception("Test error")))
+
+        assert audio_utils._get_audio_silences_pyav("test.wav") == []
+        assert "检测音频停顿时出错" in capsys.readouterr().out
+
+
 class TestGetAudioPauses:
-    """get_audio_pauses 函数的测试"""
+    """get_audio_pauses：在静音区间之上按最小间隔过滤"""
 
-    def test_silence_detection_basic(self):
-        """测试基本静音检测"""
-        # 创建一个包含静音的模拟音频
-        with patch('genvideo.utils.audio_utils.av.open') as mock_av_open:
-            mock_container = MagicMock()
-            mock_stream = MagicMock()
-            mock_container.streams.audio = [mock_stream]
+    @staticmethod
+    def _silences(monkeypatch, values):
+        monkeypatch.setattr(
+            audio_utils, "get_audio_silences", lambda path, min_pause, noise_threshold: values
+        )
 
-            # 创建静音和声音帧
-            silent_frame = MagicMock()
-            silent_frame.to_ndarray.return_value = np.array([[100]], dtype=np.int16)  # 非常小的值
-            silent_frame.pts = 0
-            silent_frame.time_base = 0.1
-            silent_frame.samples = 1024
-            silent_frame.sample_rate = 44100
+    def test_filters_points_closer_than_interval(self, monkeypatch):
+        """间隔不足 min_interval 的停顿点被丢弃"""
+        self._silences(monkeypatch, [(1.0, 1.0), (3.0, 1.0), (9.0, 1.0)])
 
-            audio_frame = MagicMock()
-            audio_frame.to_ndarray.return_value = np.array([[32767]], dtype=np.int16)  # 正常音量
-            audio_frame.pts = 2048  # 约0.1秒后
-            audio_frame.time_base = 0.1
-            audio_frame.samples = 1024
-            audio_frame.sample_rate = 44100
+        assert get_audio_pauses("a.wav", min_pause=0.5, min_interval=5.0) == [9.0]
 
-            mock_container.decode.return_value = [silent_frame, audio_frame]
-            mock_av_open.return_value.__enter__.return_value = mock_container
+    def test_zero_interval_keeps_all(self, monkeypatch):
+        """min_interval=0 时不过滤"""
+        self._silences(monkeypatch, [(1.0, 1.0), (3.0, 1.0)])
 
-            pauses = get_audio_pauses("test.wav", min_pause=0.05, noise_threshold=-35)
-            # 应该检测到静音
-            assert len(pauses) >= 0  # 根据具体实现调整
+        assert get_audio_pauses("a.wav", min_interval=0) == [1.0, 3.0]
 
-    def test_no_silence(self):
-        """测试没有静音的情况"""
-        with patch('genvideo.utils.audio_utils.av.open') as mock_av_open:
-            mock_container = MagicMock()
-            mock_stream = MagicMock()
-            mock_container.streams.audio = [mock_stream]
+    def test_no_silence_returns_empty(self, monkeypatch):
+        """没有停顿点时返回空列表"""
+        self._silences(monkeypatch, [])
 
-            # 只创建有声音的帧
-            audio_frame = MagicMock()
-            audio_frame.to_ndarray.return_value = np.array([[32767]], dtype=np.int16)
-            audio_frame.pts = 0
-            audio_frame.time_base = 0.1
-            audio_frame.samples = 1024
-            audio_frame.sample_rate = 44100
-
-            mock_container.decode.return_value = [audio_frame]
-            mock_av_open.return_value.__enter__.return_value = mock_container
-
-            pauses = get_audio_pauses("test.wav", min_pause=0.05, noise_threshold=-35)
-            assert len(pauses) == 0
-
-    def test_silence_too_short(self):
-        """测试静音时长小于最小要求的情况"""
-        with patch('genvideo.utils.audio_utils.av.open') as mock_av_open:
-            mock_container = MagicMock()
-            mock_stream = MagicMock()
-            mock_container.streams.audio = [mock_stream]
-
-            # 创建短静音帧
-            silent_frame = MagicMock()
-            silent_frame.to_ndarray.return_value = np.array([[100]], dtype=np.int16)
-            silent_frame.pts = 0
-            silent_frame.time_base = 0.1
-            silent_frame.samples = 512  # 短帧
-            silent_frame.sample_rate = 44100
-
-            mock_container.decode.return_value = [silent_frame]
-            mock_av_open.return_value.__enter__.return_value = mock_container
-
-            pauses = get_audio_pauses("test.wav", min_pause=0.1, noise_threshold=-35)
-            assert len(pauses) == 0  # 太短，不应该被检测到
-
-    def test_av_exception_handling(self, caplog):
-        """测试 PyAV 异常处理"""
-        with patch('genvideo.utils.audio_utils.av.open') as mock_av_open:
-            mock_av_open.side_effect = Exception("Test error")
-
-            pauses = get_audio_pauses("test.wav")
-            assert len(pauses) == 0
-            assert "检测音频停顿时出错" in caplog.text
-
-    def test_empty_audio_array(self):
-        """测试空音频数组的处理"""
-        with patch('genvideo.utils.audio_utils.av.open') as mock_av_open:
-            mock_container = MagicMock()
-            mock_stream = MagicMock()
-            mock_container.streams.audio = [mock_stream]
-
-            # 创建空音频帧
-            empty_frame = MagicMock()
-            empty_frame.to_ndarray.return_value = np.array([], dtype=np.int16)
-            empty_frame.pts = 0
-            empty_frame.time_base = 0.1
-            empty_frame.samples = 0
-            empty_frame.sample_rate = 44100
-
-            mock_container.decode.return_value = [empty_frame]
-            mock_av_open.return_value.__enter__.return_value = mock_container
-
-            pauses = get_audio_pauses("test.wav")
-            assert len(pauses) == 0  # 应该能处理空数组而不崩溃
-
-    def test_rms_calculation_edge_cases(self):
-        """测试 RMS 计算的边界情况"""
-        with patch('genvideo.utils.audio_utils.av.open') as mock_av_open:
-            mock_container = MagicMock()
-            mock_stream = MagicMock()
-            mock_container.streams.audio = [mock_stream]
-
-            # 测试零值RMS
-            zero_frame = MagicMock()
-            zero_frame.to_ndarray.return_value = np.array([[0]], dtype=np.int16)
-            zero_frame.pts = 0
-            zero_frame.time_base = 0.1
-            zero_frame.samples = 1024
-            zero_frame.sample_rate = 44100
-
-            mock_container.decode.return_value = [zero_frame]
-            mock_av_open.return_value.__enter__.return_value = mock_container
-
-            pauses = get_audio_pauses("test.wav", min_pause=0.05, noise_threshold=-35)
-            assert len(pauses) >= 0  # 应该能处理零值
-
-    def test_parameters_validation(self):
-        """测试参数验证"""
-        # 测试不同的参数组合
-        with patch('genvideo.utils.audio_utils.av.open') as mock_av_open:
-            mock_container = MagicMock()
-            mock_stream = MagicMock()
-            mock_container.streams.audio = [mock_stream]
-
-            normal_frame = MagicMock()
-            normal_frame.to_ndarray.return_value = np.array([[32767]], dtype=np.int16)
-            normal_frame.pts = 0
-            normal_frame.time_base = 0.1
-            normal_frame.samples = 1024
-            normal_frame.sample_rate = 44100
-
-            mock_container.decode.return_value = [normal_frame]
-            mock_av_open.return_value.__enter__.return_value = mock_container
-
-            # 测试不同的参数组合
-            pauses1 = get_audio_pauses("test.wav", min_pause=0.1, noise_threshold=-30)
-            pauses2 = get_audio_pauses("test.wav", min_pause=0.5, noise_threshold=-40)
-
-            assert isinstance(pauses1, list)
-            assert isinstance(pauses2, list)
+        assert get_audio_pauses("a.wav") == []

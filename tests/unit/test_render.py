@@ -1,11 +1,14 @@
 """
 render 包（编码器 / 进度计时 / ffmpeg 滤镜链后端）的单元测试
 """
+from types import SimpleNamespace
+
 import pytest
 
 from genvideo.render import encoder as encoder_mod
 from genvideo.render import ffmpeg as ffmpeg_mod
 from genvideo.render import progress as progress_mod
+from genvideo.utils.media_utils import MediaType
 
 
 # ---------------------------------------------------------------------------
@@ -113,6 +116,10 @@ class TestClampTransition:
 
 class TestBuildFilterComplex:
     @staticmethod
+    def _media(count, media_type=MediaType.IMAGE):
+        return [SimpleNamespace(media_type=media_type, path=f"/tmp/m{i}.mp4") for i in range(count)]
+
+    @staticmethod
     def _fullscreen():
         # 无背景无 mask：图片 cover 铺满
         return dict(img_base=0, mask_idx=None, has_bg=False, has_mask=False, hero_rect=(0, 0, 1920, 1080))
@@ -122,14 +129,21 @@ class TestBuildFilterComplex:
         # 有背景有 mask：图片 cover + alphamerge + overlay
         return dict(img_base=3, mask_idx=6, has_bg=True, has_mask=True, hero_rect=(0, 0, 1152, 1080))
 
+    def _build(self, durations, transition=0.0, ass_path=None, fontsdir=None,
+               media_type=MediaType.IMAGE, fps=24, **kwargs):
+        media = self._media(max(1, len(durations)), media_type)
+        return ffmpeg_mod._build_filter_complex(
+            durations, media, [1920, 1080], fps, transition, ass_path, fontsdir, **kwargs
+        )
+
     def test_fullscreen_cover(self):
-        fc = ffmpeg_mod._build_filter_complex([3.0], [1920, 1080], 0.0, [], 0, **self._fullscreen())
+        fc = self._build([3.0], **self._fullscreen())
         assert "scale=1920:1080" in fc
         assert "null[vout]" in fc
         assert "overlay" not in fc and "alphamerge" not in fc
 
     def test_hero_fade_alphamerge_overlay(self):
-        fc = ffmpeg_mod._build_filter_complex([3.0], [1920, 1080], 0.0, [], 0, **self._hero_fade())
+        fc = self._build([3.0], **self._hero_fade())
         assert "scale=1152:1080" in fc
         assert "alphamerge" in fc
         assert "overlay=0:0" in fc
@@ -138,28 +152,68 @@ class TestBuildFilterComplex:
         opts = self._hero_fade()
         opts["has_mask"] = False
         opts["mask_idx"] = None
-        fc = ffmpeg_mod._build_filter_complex([3.0], [1920, 1080], 0.0, [], 0, **opts)
+        fc = self._build([3.0], **opts)
         assert "alphamerge" not in fc
         assert "overlay=0:0" in fc
 
     def test_multi_segment_concat_no_transition(self):
-        fc = ffmpeg_mod._build_filter_complex([2.0, 3.0], [1280, 720], 0.0, [], 0, **self._fullscreen())
+        fc = self._build([2.0, 3.0], **self._fullscreen())
         assert "concat=n=2:v=1:a=0" in fc
         assert "xfade" not in fc
 
     def test_multi_segment_xfade(self):
         # durations=[3,5,4], trans=1 -> offsets: xfade1=3, xfade2=8
-        fc = ffmpeg_mod._build_filter_complex([3.0, 5.0, 4.0], [1280, 720], 1.0, [], 0, **self._fullscreen())
+        fc = self._build([3.0, 5.0, 4.0], transition=1.0, **self._fullscreen())
         assert "xfade=transition=fade:duration=1.0000:offset=3.0000" in fc
         assert "xfade=transition=fade:duration=1.0000:offset=8.0000" in fc
 
-    def test_subtitle_overlay_enable(self):
-        # 两条字幕：sub_base=1，通过 overlay + x/y 定位 + enable 时间窗叠加
-        subs = [
-            {"start": 0.5, "end": 1.5, "x": 100, "y": 200},
-            {"start": 2.0, "end": 3.0, "x": 120, "y": 220},
-        ]
-        fc = ffmpeg_mod._build_filter_complex([3.0], [1280, 720], 0.0, subs, 1, **self._fullscreen())
-        assert "overlay=100:200:enable='between(t,0.5000,1.5000)'" in fc
-        assert "overlay=120:220:enable='between(t,2.0000,3.0000)'" in fc
-        assert "[1:v]overlay" in fc and "[2:v]overlay" in fc
+    def test_video_segment_normalizes_rate_and_timebase(self):
+        """视频段要重置 PTS 再定帧率，否则 xfade 取不到常量帧率"""
+        fc = self._build([3.0], media_type=MediaType.VIDEO, fps=24, **self._fullscreen())
+        assert "setpts=PTS-STARTPTS" in fc
+        assert "fps=24" in fc
+        assert fc.index("setpts=PTS-STARTPTS") < fc.index("fps=24")
+        assert "overlay" not in fc and "alphamerge" not in fc
+
+    def test_ass_subtitle_filter(self):
+        """字幕走单条 ass 滤镜，不再生成逐条 overlay"""
+        fc = self._build([3.0], ass_path="/tmp/sub.ass", **self._fullscreen())
+        assert "ass=filename=/tmp/sub.ass" in fc
+        assert "enable='between" not in fc
+        assert fc.rstrip().endswith("[vout]")
+
+    def test_ass_subtitle_fontsdir(self):
+        """显式配置字体时把 fontsdir 传给 libass"""
+        fc = self._build([3.0], ass_path="/tmp/sub.ass", fontsdir="/tmp/fonts", **self._fullscreen())
+        assert "fontsdir=/tmp/fonts" in fc
+
+
+class TestBuildCommand:
+    @staticmethod
+    def _media(count, media_type=MediaType.IMAGE):
+        return [SimpleNamespace(media_type=media_type, path=f"/tmp/m{i}.mp4") for i in range(count)]
+
+    def _command(self, media, durations, transition=0.0):
+        return ffmpeg_mod._build_command(
+            media, durations, "audio.m4a", "out.mp4", [1920, 1080], 24, transition,
+            None, None, "libx264", "veryfast", "5000k", None, None, (0, 0, 1920, 1080),
+        )
+
+    def test_image_input_uses_loop(self):
+        command = self._command(self._media(1), [3.0])
+        index = command.index("/tmp/m0.mp4")
+        assert command[index - 1] == "-i"
+        assert "-loop" in command[max(0, index - 7):index]
+        assert "-framerate" in command[max(0, index - 7):index]
+
+    def test_video_input_has_no_loop(self):
+        """视频段直接按需截取，不能再加 -loop（否则会被无限循环）"""
+        command = self._command(self._media(1, MediaType.VIDEO), [3.0])
+        index = command.index("/tmp/m0.mp4")
+        assert command[index - 3:index] == ["-t", "3.0000", "-i"]
+        assert "-loop" not in command
+
+    def test_audio_input_index_after_segments(self):
+        command = self._command(self._media(2), [2.0, 3.0])
+        assert command[command.index("audio.m4a") - 1] == "-i"
+        assert "-map" in command and "2:a:0" in command

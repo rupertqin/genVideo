@@ -11,12 +11,12 @@ genVideo 是一个基于 MoviePy 和 PyAV 的智能图片/视频混合轮播视�
 
 - 🎬 **智能轮播**: 按原文稿段落末尾切图（段落字数超过阈值才切），自动分配媒体展示时间
 - 🖼️ **视频支持**: 支持图片和视频混合轮播，视频自动循环播放
-- 💬 **字幕烧录**: 基于 PyAV 解析 SRT 字幕并叠加到画面（硬字幕）
+- 💬 **字幕烧录**: 基于 PyAV 解析 SRT 字幕并叠加到画面（硬字幕）；ffmpeg 后端用 libass 整轨烧录
 - 🎵 **音频同步**: 完美匹配视频与音频时长，确保音画同步
 - 🎨 **动画效果**: 支持缩放、平移等多种动画效果，可随机或固定配置
 - 🔄 **过渡效果**: 内置淡入淡出过渡，营造流畅的视觉体验
 - 📱 **多尺寸支持**: 支持横屏、竖屏、方形等多种视频尺寸预设
-- ⚡ **高性能**: 使用 PyAV 进行音频分析，避免频繁调用 ffmpeg 命令行
+- ⚡ **高性能**: 静音检测交给 ffmpeg 的 `silencedetect`（一次解码），切片背景整片只编码一次
 - 🎯 **智能适配**: 自动循环使用媒体以覆盖所有音频段落
 
 ## 📋 系统要求
@@ -252,8 +252,14 @@ python -m genvideo --subtitle-font /path/to/font.ttf   # 指定字体（默认�
 
 - 字幕解析使用 **PyAV 的 Subtitle API**（`container.streams.subtitles` + `SubtitleStream.decode2`
   得到 `SubtitleSet`，读取 `AssSubtitle` 的文本与时间轴），无需额外第三方字幕库；
-- 渲染使用 Pillow 生成带描边与半透明底色的 RGBA 图层，再由 MoviePy 按时间区间叠加到成片；
 - 常见 PyAV 版本差异（如 16.x 的 `dialogue` 属性异常）已做回退兼容。
+
+两种后端烧字幕的方式不同，样式参数（字号 / 颜色 / 底部距离 / 横竖屏两套值 / 去标点 / 最大宽度）都生效：
+
+- **`frame` 后端**：Pillow 生成带描边与半透明底色的 RGBA 图层，再由 MoviePy 按时间区间叠加，底色是**圆角框**；
+- **`ffmpeg` 后端**：整轨字幕写成一份临时 `.ass`，用 libass 的 `ass` 滤镜一次烧录（字幕条数不影响滤镜图规模），
+  底色框是**直角方框**（libass 的 `BorderStyle=4`，不支持圆角）。中文字体按 `subtitle.font` 解析，
+  找不到时自动选系统中文字体。
 
 #### 编码器与渲染后端（性能）
 
@@ -278,14 +284,16 @@ python -m genvideo --encoder h264_videotoolbox --bitrate 12000k
 `backend` 决定「帧如何生成与合成」：
 
 - `frame`（默认）：MoviePy 逐帧后端。支持视频混排、Ken Burns 动画、可插拔布局（fullscreen/card/hero），灵活但逐帧在 Python 层处理。
-- `ffmpeg`：纯 ffmpeg 滤镜链后端。把**缩放、转场、字幕全部下推到 ffmpeg**，整条管线在 ffmpeg 内部完成，配硬件编码器后接近剪辑软件速度。仅支持**图片轮播**（不含视频/动画）。
+- `ffmpeg`：纯 ffmpeg 滤镜链后端。把**缩放、转场、字幕全部下推到 ffmpeg**，整条管线在 ffmpeg 内部完成，配硬件编码器后接近剪辑软件速度。
+  图片轮播与**切片背景（视频段）**都走这条链路；整片只编码一次，实测 1080×1920@24fps 约 8 倍实时（≈190 fps）。
 
 ```bash
 # 图片轮播 + 更快的滤镜链渲染
 python -m genvideo --backend ffmpeg
 ```
 
-> `ffmpeg` 后端遇到视频/动画素材会自动报错并提示改用 `frame` 后端。
+> 本地素材目录（`media.type: dir`）里含视频或动画时，`ffmpeg` 后端仍会报错并提示改用 `frame`——那条路径的
+> 定位/循环由 MoviePy 负责。切片库（`media.type: database`）固定走 `ffmpeg`，`backend` 参数会被忽略。
 
 ### 可用的视频尺寸预设
 
@@ -444,7 +452,7 @@ encoder: auto            # libx264 | h264_videotoolbox | h264_nvenc | ... | auto
 preset: veryfast         # 仅 libx264 生效
 bitrate: 5000k
 animation: false         # 图片是否加随机缩放/平移动画
-backend: frame           # frame（MoviePy 逐帧）| ffmpeg（滤镜链，仅图片，更快）
+backend: frame           # frame（MoviePy 逐帧）| ffmpeg（滤镜链，更快；切片库固定用它）
 layout: fullscreen       # 画面布局组件：fullscreen | card | hero
 
 switch:
@@ -531,10 +539,23 @@ python -m genvideo
 
 - **直接查库**：`src` 以只读方式连接 semantic-video 的 SQLite（`media.database.db`），不导出清单；
   库里没有可用切片（源文件缺失、描述为空、时间无效）时会打印汇总并跳过，需要对方修数据。
-- **只能配 `backend: frame`**：ffmpeg 滤镜链后端只支持图片轮播，配错会直接报错。
+- **固定走 `ffmpeg` 滤镜链**：切片路径不再逐帧合成，`backend` 参数被忽略（传 `frame` 只会打印提示），
+  成片一次性编码，字幕由 libass 整轨烧录。
 - **画面按 fullscreen 铺满**：切片会缩放到成片尺寸并裁切（cover），`card` / `hero` 的布局参数不生效。
 - **片段时长**：切片比格子短则循环填满，长了则截断；截取结果与向量都存在 `media.database.cache_dir`，
-  同一格重复渲染直接复用。
+  同一格重复渲染直接复用（缓存文件名带版本前缀，编码参数变化后旧片不会被误用）。
+  同一 clip 被多个格子选中时只从源片转码一次（生成长度足够的「母版」），其余格子从母版派生。
+- **耗时分布**：日志会打印 `[计时] 静音检测 / 切片截取 / 渲染` 三段耗时，便于定位瓶颈。
+  实测（1080×1920@24fps，整片 853.9 秒、42 个切换点）：
+
+  | 阶段 | 首轮（无缓存） | 再次运行（缓存命中） |
+  | --- | --- | --- |
+  | 静音检测 | 0.2s | 0.2s |
+  | 切片截取 | 157.1s | 11.9s（其中向量模型加载约 10s） |
+  | 渲染 | 122.8s | 124.7s |
+  | **总耗时** | **4 分 40 秒** | **2 分 17 秒** |
+
+  逐帧后端（`frame`）同一条片约 73 分 34 秒，即渲染环节快了约 40 倍（≈167~187 fps vs 4.65 fps）。
 - **匹配质量**：分数是余弦相似度，中文小模型下 0.4~0.6 属正常区间；想更准可以换更大的模型
   （`media.database.model` 支持任意 sentence-transformers 模型名或本地路径）。
 
@@ -628,6 +649,7 @@ genVideo/
 │       ├── render/        # 渲染层（编码器选择 / 进度计时 / ffmpeg 滤镜链后端）
 │       │   ├── encoder.py # 硬件编码器探测 + auto 解析 + 编码参数
 │       │   ├── progress.py # 渲染进度与 fps 计时
+│       │   ├── subtitles_ass.py # ASS 字幕构建（libass 烧录用，横竖屏样式映射）
 │       │   └── ffmpeg.py  # ffmpeg 滤镜链后端（缩放/字幕/转场下推）
 │       └── utils/         # 工具模块
 │           ├── audio_utils.py    # 音频处理工具

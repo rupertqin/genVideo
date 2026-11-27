@@ -5,8 +5,11 @@ ffmpeg 滤镜链渲染后端。
 ffmpeg 的滤镜图（filter_complex），整条管线在 ffmpeg 内部完成，可搭配硬件
 编码器，接近剪辑软件的速度。
 
-适用场景：**纯图片轮播**（不支持视频混排与 Ken Burns 动画，遇到会自动回退
-或报错）。视频/动画场景仍走 MoviePy 逐帧后端。
+支持两种素材：
+    - 图片轮播：静态布局（fullscreen / card / hero）
+    - 视频段落（切片背景）：每个切片段已由 ``cut_clip`` 转成目标尺寸/帧率，
+      这里只按段取用、用 xfade 串联，布局固定 fullscreen
+字幕统一写成 ASS 交给 libass（``ass`` 滤镜）烧录，底色框是直角。
 """
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from genvideo.render.encoder import build_ffmpeg_encode_args, _ffmpeg_candidates
 from genvideo.render.progress import default_progress_printer, parse_ffmpeg_progress
+from genvideo.render.subtitles_ass import build_ass, escape_filter_path, resolve_font
 from genvideo.utils.layouts import render_layout_static
 from genvideo.utils.media_utils import ensure_parent_dir, MediaType
 
@@ -38,10 +42,10 @@ def render_slideshow_ffmpeg(
     layout_options: Optional[dict] = None,
 ) -> None:
     """
-    用纯 ffmpeg 滤镜链渲染图片轮播视频。
+    用纯 ffmpeg 滤镜链渲染轮播视频（图片段或视频段）。
 
     参数:
-        media_items: MediaItem 列表（只支持图片）
+        media_items: MediaItem 列表（图片或视频；视频段需已是目标尺寸/帧率）
         change_points: 切换时间点（秒），含首尾 [0, ..., total]
         audio_path: 音频文件路径
         output_path: 输出文件路径
@@ -51,23 +55,22 @@ def render_slideshow_ffmpeg(
         subtitle_path: 字幕文件（.srt/.ass），None 表示不叠加
         subtitle_options: 字幕样式（font_size/bottom_ratio/text_color/stroke_width）
         encoder / preset / bitrate: 编码参数
-        layout_name: 布局组件名（fullscreen / hero），与 frame 后端共用同一套定义
+        layout_name: 布局组件名（fullscreen / card / hero），与 frame 后端共用同一套定义
         layout_options: 布局参数（与 frame 后端一致）
 
     异常:
-        ValueError: media_items 含视频，或 layout 暂不支持 ffmpeg 后端
+        ValueError: 视频段配了非 fullscreen 布局，或 layout 暂不支持 ffmpeg 后端
         RuntimeError: ffmpeg 执行失败
     """
     widths = [int(stage_size[0]), int(stage_size[1])]
     durations = _segment_durations(change_points)
 
-    # 只支持图片：遇到视频让调用方回退到逐帧后端
-    for item in media_items:
-        if item.media_type != MediaType.IMAGE:
-            raise ValueError(
-                f"ffmpeg 后端只支持图片轮播，遇到视频: {item.path}。"
-                f"请改用逐帧后端（backend=frame）以支持视频/动画。"
-            )
+    has_video = any(item.media_type == MediaType.VIDEO for item in media_items)
+    if has_video and layout_name != "fullscreen":
+        raise ValueError(
+            f"视频段落只支持 fullscreen 布局，当前 layout='{layout_name}'。"
+            f"切片背景请把 layout 改回 fullscreen。"
+        )
 
     # 渲染布局静态资源（背景图 + 渐隐 mask + 图片区域），复用 frame 后端的视觉定义
     static = render_layout_static(layout_name, stage_size, layout_options or {})
@@ -76,9 +79,8 @@ def render_slideshow_ffmpeg(
 
     effective_trans = _clamp_transition(transition_duration, durations)
     bg_path, mask_path, tmpdir = _dump_static(static)
-    # 字幕：复用 frame 后端的 PIL 渲染（圆角底色 + 描边逐行），预渲染成透明 PNG，
-    # 再由 ffmpeg overlay 叠加——彻底对齐 frame 后端的字幕样式，不用 libass 的直角 box。
-    sub_overlays, sub_tmpdir = _prepare_subtitles(
+    # 字幕：整轨写成 ASS，交给 libass 一次烧录（底色为直角方框）
+    ass_path, fontsdir, sub_tmpdir = _prepare_ass(
         subtitle_path, stage_size, subtitle_options, sum(durations)
     )
     try:
@@ -90,7 +92,8 @@ def render_slideshow_ffmpeg(
             size=widths,
             fps=fps,
             transition=effective_trans,
-            sub_overlays=sub_overlays,
+            ass_path=ass_path,
+            fontsdir=fontsdir,
             encoder=encoder,
             preset=preset,
             bitrate=bitrate,
@@ -162,45 +165,41 @@ def _cleanup(tmpdir: Optional[str]) -> None:
         pass
 
 
-def _prepare_subtitles(
+def _prepare_ass(
     subtitle_path: Optional[str],
     size: Tuple[int, int],
     options: Optional[dict],
     duration: float,
-) -> Tuple[List[dict], Optional[str]]:
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """
-    解析字幕并把每条字幕用 frame 后端的 PIL 渲染成透明 PNG。
+    解析字幕并写成临时 .ass（供 libass 的 ``ass`` 滤镜一次烧录）。
 
     返回:
-        (overlays, tmpdir)
-        overlays: [{"path": str, "start": float, "end": float}, ...]
-        tmpdir: 存放 PNG 的临时目录（无字幕时为 None）
+        (ass_path, fontsdir, tmpdir)
+        ass_path: .ass 文件路径；无字幕时为 None
+        fontsdir: 仅当显式配置了字体文件时才返回其目录（交给 libass 查找），
+                  否则 None（用系统字体提供者，macOS 下已验证可用）
+        tmpdir: 存放 .ass 的临时目录（无字幕时为 None）
     """
     if not subtitle_path:
-        return [], None
-    import numpy as np
-    from PIL import Image
+        return None, None, None
 
-    from genvideo.utils.subtitle_utils import filter_cues, load_subtitles, render_subtitle_frame
+    from genvideo.utils.subtitle_utils import filter_cues, load_subtitles
 
     cues = filter_cues(load_subtitles(subtitle_path), duration)
     if not cues:
-        return [], None
+        return None, None, None
 
-    tmpdir = tempfile.mkdtemp(prefix="genvideo_sub_")
-    overlays: List[dict] = []
-    for i, cue in enumerate(cues):
-        rgba = render_subtitle_frame(cue.text, size, **(options or {}))
-        # 裁剪到 alpha 包围盒，避免每条字幕都是全尺寸 PNG（解码开销大）
-        ys, xs = np.nonzero(rgba[:, :, 3])
-        if ys.size == 0:
-            continue
-        y0, y1 = int(ys.min()), int(ys.max()) + 1
-        x0, x1 = int(xs.min()), int(xs.max()) + 1
-        path = os.path.join(tmpdir, f"sub_{i:04d}.png")
-        Image.fromarray(rgba[y0:y1, x0:x1]).save(path)
-        overlays.append({"path": path, "start": cue.start, "end": cue.end, "x": x0, "y": y0})
-    return overlays, tmpdir
+    tmpdir = tempfile.mkdtemp(prefix="genvideo_ass_")
+    ass_path = os.path.join(tmpdir, "subtitle.ass")
+    if not build_ass(cues, size, options or {}, ass_path):
+        _cleanup(tmpdir)
+        return None, None, None
+
+    fontsdir = None
+    if (options or {}).get("font_path"):
+        fontsdir = resolve_font(options)[1]
+    return ass_path, fontsdir, tmpdir
 
 
 def _build_command(
@@ -211,7 +210,8 @@ def _build_command(
     size: List[int],
     fps: int,
     transition: float,
-    sub_overlays: List[dict],
+    ass_path: Optional[str],
+    fontsdir: Optional[str],
     encoder: str,
     preset: Optional[str],
     bitrate: Optional[str],
@@ -219,7 +219,7 @@ def _build_command(
     mask_path: Optional[str],
     hero_rect: Tuple[int, int, int, int],
 ) -> List[str]:
-    """组装完整 ffmpeg 命令（背景/图片输入 + filter_complex + 音频 + 编码）。"""
+    """组装完整 ffmpeg 命令（背景/段落输入 + filter_complex + 音频 + 编码）。"""
     n = len(durations)
     command = [_ffmpeg_exe(), "-hide_banner", "-y"]
     has_bg = bg_path is not None
@@ -231,30 +231,28 @@ def _build_command(
             input_dur = dur + (transition if i < n - 1 else 0.0)
             command += ["-loop", "1", "-framerate", str(fps), "-t", f"{input_dur:.4f}", "-i", bg_path]
 
-    # 图片段输入（每段一张，循环使用，多给 transition 时长用于 xfade 重叠）
+    # 段落输入：图片用 loop 补足时长；视频段直接按需截取（切片段已含 transition 冗余）
     for i, dur in enumerate(durations):
         item = media_items[i % len(media_items)]
         input_dur = dur + (transition if i < n - 1 else 0.0)
-        command += ["-loop", "1", "-framerate", str(fps), "-t", f"{input_dur:.4f}", "-i", item.path]
+        if item.media_type == MediaType.IMAGE:
+            command += ["-loop", "1", "-framerate", str(fps), "-t", f"{input_dur:.4f}", "-i", item.path]
+        else:
+            command += ["-t", f"{input_dur:.4f}", "-i", item.path]
 
     # 渐隐 mask 输入（loop 以对齐各段时长）
     if mask_path:
         command += ["-loop", "1", "-framerate", str(fps), "-i", mask_path]
-
-    # 字幕透明 PNG 输入（每条 loop 整个时长，由 overlay 的 enable 控制显示窗口）
-    for ov in sub_overlays:
-        command += ["-loop", "1", "-framerate", str(fps), "-t", f"{total:.4f}", "-i", ov["path"]]
 
     # 音频输入
     command += ["-i", audio_path]
 
     img_base = n if has_bg else 0
     mask_idx = img_base + n if mask_path else None
-    sub_base = (mask_idx + 1) if mask_idx is not None else (img_base + n)
-    audio_idx = sub_base + len(sub_overlays)
+    audio_idx = (mask_idx + 1) if mask_idx is not None else (img_base + n)
 
     command += ["-filter_complex", _build_filter_complex(
-        durations, size, transition, sub_overlays, sub_base,
+        durations, media_items, size, fps, transition, ass_path, fontsdir,
         img_base=img_base, mask_idx=mask_idx, has_bg=has_bg,
         has_mask=mask_path is not None, hero_rect=hero_rect,
     )]
@@ -276,10 +274,12 @@ def _build_command(
 
 def _build_filter_complex(
     durations: List[float],
+    media_items: Sequence,
     size: List[int],
+    fps: int,
     transition: float,
-    sub_overlays: List[dict],
-    sub_base: int,
+    ass_path: Optional[str],
+    fontsdir: Optional[str],
     img_base: int,
     mask_idx: Optional[int],
     has_bg: bool,
@@ -289,18 +289,30 @@ def _build_filter_complex(
     """
     生成 filter_complex 字符串。
 
-    结构：图片 cover → (alphamerge 渐隐 mask) → (overlay 静态背景) → 串段(concat/xfade) → 字幕 overlay。
-    fullscreen（无背景无 mask）时等价于「图片 cover 铺满」。
+    图片段：cover → (alphamerge 渐隐 mask) → (overlay 静态背景)；
+    视频段：fps/尺寸/时间基归一（切片段已是目标规格，scale 仅作兜底）；
+    最后串段（concat 或 xfade）→ ASS 字幕 → [vout]。
     """
-    w, h = size
     n = len(durations)
     hx, hy, hw, hh = hero_rect
 
     parts: List[str] = []
     for i in range(n):
-        img_idx = img_base + i
+        item = media_items[i % len(media_items)]
+        src_idx = img_base + i
+
+        if item.media_type == MediaType.VIDEO:
+            # 视频段：统一尺寸/sar/帧率。setpts 必须放在 fps 之前——
+            # 之后再加 fps 才会重新确定帧率，否则 xfade 取不到常量帧率（报 1/0）
+            parts.append(
+                f"[{src_idx}:v]setpts=PTS-STARTPTS,fps={fps},"
+                f"scale={hw}:{hh}:force_original_aspect_ratio=increase,crop={hw}:{hh},"
+                f"setsar=1,format=yuv420p[seg{i}]"
+            )
+            continue
+
         cover = (
-            f"[{img_idx}:v]scale={hw}:{hh}:force_original_aspect_ratio=increase,"
+            f"[{src_idx}:v]scale={hw}:{hh}:force_original_aspect_ratio=increase,"
             f"crop={hw}:{hh},setsar=1"
         )
         if has_bg:
@@ -334,16 +346,12 @@ def _build_filter_complex(
             cur = out_label
         last_label = "[vout0]"
 
-    # 字幕：用预渲染的透明 PNG overlay（裁剪到文字包围盒，x/y 定位 + enable 时间窗）
-    if sub_overlays:
-        cur = last_label
-        for i, ov in enumerate(sub_overlays):
-            out_label = f"[subov{i}]" if i < len(sub_overlays) - 1 else "[vout]"
-            parts.append(
-                f"{cur}[{sub_base + i}:v]overlay={ov['x']}:{ov['y']}:"
-                f"enable='between(t,{ov['start']:.4f},{ov['end']:.4f})'{out_label}"
-            )
-            cur = out_label
+    # 字幕：整轨 ASS 交给 libass（滤镜链只多一个节点，与字幕条数无关）
+    if ass_path:
+        ass_filter = f"ass=filename={escape_filter_path(ass_path)}"
+        if fontsdir:
+            ass_filter += f":fontsdir={escape_filter_path(fontsdir)}"
+        parts.append(f"{last_label}{ass_filter},format=yuv420p[vout]")
     else:
         parts.append(f"{last_label}null[vout]")
 

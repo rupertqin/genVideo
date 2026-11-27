@@ -4,7 +4,7 @@
 # 即：这里配的是默认值，命令行仍可临时覆盖（例如 --subtitle-size 48）。
 
 # ============ 视频输出 ============
-size: 尺寸预设（HD_720P          # 尺寸预设（HD_720P / HD_1080P / PORTRAIT_1080P  PORTRAIT_720P ...）或 "1280x720"
+size: HD_1080P          # 尺寸预设（HD_720P / HD_1080P / PORTRAIT_1080P ...）或 "1280x720"
 fps: 24                # 帧率；总帧数 = 时长 x fps，直接影响编码耗时
 
 # 输出时长（同时截断音频）；null = 用完整音频
@@ -15,14 +15,15 @@ fps: 24                # 帧率；总帧数 = 时长 x fps，直接影响编码�
 #   3:00                      -> 3 分 0 秒
 #   00:03:00                  -> 时:分:秒
 #   00:03:00.250              -> 精确到毫秒
-# duration: 00:00:05.250
-duration: null
+duration: 00:01:05.250
+# duration: null
 transition: 1.0        # 媒体切换过渡时长（秒）
 encoder: auto          # libx264 | h264_videotoolbox | h264_nvenc | ... | auto（自动探测硬编）
 preset: veryfast       # 仅 libx264 生效：ultrafast ... medium ... veryslow
 bitrate: 5000k         # 视频码率（硬件编码器建议调高，如 12000k）
 animation: false       # 是否给图片加随机缩放/平移动画（会明显降低编码速度）
-backend: frame         # 渲染后端：frame（MoviePy 逐帧，支持视频/动画）| ffmpeg（滤镜链，仅图片，更快）
+backend: frame         # 渲染后端：frame（MoviePy 逐帧，支持视频/动画；仅 media.type=dir 生效）
+                       #              | ffmpeg（滤镜链，速度快；切片库 media.type=database 固定用它）
 layout: fullscreen     # 画面布局组件：fullscreen（全屏铺满） | card（背景不铺满+标题） | hero（杂志封面风）
 
 # ============ 素材输入 ============

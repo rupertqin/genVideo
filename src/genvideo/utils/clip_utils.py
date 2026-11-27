@@ -22,12 +22,16 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from genvideo.render.encoder import build_ffmpeg_encode_args, resolve_encoder
 from genvideo.utils.subtitle_utils import SubtitleCue
 
 # 需要的最小表集合（其余表用于补标签，缺失不影响主流程）
 REQUIRED_TABLES = ("videos", "scenes")
 
 EMBEDDING_CACHE_NAME = "embeddings.npz"
+
+# 切片段缓存版本：编码参数/文件名规则变化时递增，避免复用旧片导致新参数不生效
+CLIP_CACHE_VERSION = "v2"
 
 
 @dataclass
@@ -386,10 +390,65 @@ def clip_cache_path(
     """片段缓存路径（同一格、同尺寸、同帧率重复渲染直接复用）"""
     width, height = stage_size
     name = (
-        f"{clip.clip_id}_{clip.start:.2f}_{clip.end:.2f}"
+        f"{CLIP_CACHE_VERSION}_{clip.clip_id}_{clip.start:.2f}_{clip.end:.2f}"
         f"_{duration:.2f}_{width}x{height}_{int(fps)}.mp4"
     )
     return os.path.join(cache_dir, name)
+
+
+_ENCODER_CACHE: dict = {}
+
+
+def _resolve_encoder(encoder: str) -> str:
+    """解析编码器：``auto`` 时探测硬件编码器，结果缓存避免每个片段都探测一次"""
+    if encoder != "auto":
+        return encoder
+    if "auto" not in _ENCODER_CACHE:
+        _ENCODER_CACHE["auto"] = resolve_encoder("auto")
+    return _ENCODER_CACHE["auto"]
+
+
+def _probe_video(path: str) -> Optional[Tuple[int, int, float]]:
+    """
+    探测源视频 (宽, 高, 帧率)；读不到时返回 None。
+
+    用 PyAV 而不是 ffprobe：imageio-ffmpeg 只带 ffmpeg，没有 ffprobe。
+    """
+    try:
+        import av
+
+        with av.open(path) as container:
+            stream = container.streams.video[0]
+            fps = float(stream.average_rate) if stream.average_rate else 0.0
+            return int(stream.width or 0), int(stream.height or 0), fps
+    except Exception:
+        return None
+
+
+def _matches_stage(path: str, stage_size: Tuple[int, int], fps: int) -> bool:
+    """源视频是否已是目标分辨率与帧率（可直接复制码流，无需缩放/转帧）"""
+    probe = _probe_video(path)
+    if not probe:
+        return False
+    width, height, source_fps = probe
+    return (width, height) == (int(stage_size[0]), int(stage_size[1])) and abs(
+        source_fps - float(fps)
+    ) <= 0.01
+
+
+def _encode_args(encoder: str, fps: int) -> List[str]:
+    """转码参数：只留主视频流、统一帧率、去音轨；编码器可用硬件加速"""
+    args = [
+        "-map", "0:v:0",
+        "-map_metadata", "-1",
+        "-map_chapters", "-1",
+        "-sn", "-dn",
+        "-r", str(int(fps)),
+        "-an",
+    ]
+    args += build_ffmpeg_encode_args(encoder, "veryfast", None)
+    args += ["-pix_fmt", "yuv420p"]
+    return args
 
 
 def _run_ffmpeg(cmd: Sequence[str], tip: str) -> None:
@@ -408,6 +467,7 @@ def cut_clip(
     stage_size: Tuple[int, int],
     fps: int,
     ffmpeg: Optional[str] = None,
+    encoder: str = "auto",
 ) -> str:
     """
     从源视频按 [start, end) 截取片段，转码到目标尺寸并去掉音轨。
@@ -421,6 +481,7 @@ def cut_clip(
         stage_size (tuple[int, int]): 目标分辨率 (宽, 高)
         fps (int): 目标帧率
         ffmpeg (str): ffmpeg 可执行文件；None 时自动查找
+        encoder (str): 编码器；``auto`` 表示探测硬件编码器（探测不到回退 libx264）
 
     返回:
         str: dst_path
@@ -431,22 +492,33 @@ def cut_clip(
     os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
     exe = ffmpeg or _ffmpeg_exe()
     width, height = stage_size
+
+    # 源已是目标分辨率/帧率：直接复制码流，省掉一次全片解码 + 转码
+    if clip.duration >= duration and _matches_stage(clip.video_path, stage_size, fps):
+        _run_ffmpeg(
+            [
+                exe, "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", f"{clip.start:.3f}",
+                "-i", clip.video_path,
+                "-t", f"{duration:.3f}",
+                "-map", "0:v:0",
+                "-map_metadata", "-1",
+                "-map_chapters", "-1",
+                "-sn", "-dn",
+                "-an",
+                "-c", "copy",
+                dst_path,
+            ],
+            f"复制切片失败（{clip.clip_id}）",
+        )
+        return dst_path
+
     video_filter = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
         f"crop={width}:{height}"
     )
     # 只保留主视频流：源片常带章节与字幕/数据流，MoviePy 解析章节会报错
-    encode_args = [
-        "-map", "0:v:0",
-        "-map_metadata", "-1",
-        "-map_chapters", "-1",
-        "-sn", "-dn",
-        "-r", str(int(fps)),
-        "-an",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-pix_fmt", "yuv420p",
-    ]
+    encode_args = _encode_args(_resolve_encoder(encoder), fps)
 
     if clip.duration >= duration:
         # 片段够长：一次截取到位
@@ -503,4 +575,53 @@ def cut_clip(
         for path in (list_path, segment_path):
             if os.path.exists(path):
                 os.remove(path)
+    return dst_path
+
+
+def cut_clip_from_master(
+    master_path: str,
+    dst_path: str,
+    duration: float,
+    fps: int,
+    ffmpeg: Optional[str] = None,
+) -> str:
+    """
+    从母版片段（已是目标尺寸/帧率）截出更短的片段，供同一 clip 的其它格子复用。
+
+    母版由 ``cut_clip`` 按该 clip 的最长需求生成；这里只做解码 + 重新编码，
+    不再解码 4K 源片，也不做缩放。
+
+    参数:
+        master_path (str): 母版文件（长度 >= duration）
+        dst_path (str): 输出文件
+        duration (float): 需要的时长（秒）
+        fps (int): 目标帧率
+        ffmpeg (str): ffmpeg 可执行文件；None 时自动查找
+
+    返回:
+        str: dst_path
+    """
+    if os.path.exists(dst_path) and os.path.getsize(dst_path) > 0:
+        return dst_path
+
+    os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+    exe = ffmpeg or _ffmpeg_exe()
+    _run_ffmpeg(
+        [
+            exe, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", master_path,
+            "-t", f"{duration:.3f}",
+            "-map", "0:v:0",
+            "-map_metadata", "-1",
+            "-map_chapters", "-1",
+            "-sn", "-dn",
+            "-r", str(int(fps)),
+            "-an",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-pix_fmt", "yuv420p",
+            dst_path,
+        ],
+        f"从母版截取片段失败（{os.path.basename(master_path)}）",
+    )
     return dst_path
