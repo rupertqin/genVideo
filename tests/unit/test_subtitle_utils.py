@@ -519,3 +519,98 @@ class TestBurnSubtitles:
         assert (
             large.frame_function(1.5).sum() > small.frame_function(1.5).sum()
         )
+
+
+class _FixedWidthFont:
+    """每个字符等宽的假字体：折行逻辑与系统字体无关，测试才能稳定复现"""
+
+    def __init__(self, char_width=10):
+        self.char_width = char_width
+
+    def getlength(self, text):
+        return len(text) * self.char_width
+
+
+class TestWrapText:
+    """_wrap_text：按宽度折行，且遵守行首禁则（标点不独自占一行）"""
+
+    FONT = _FixedWidthFont(10)
+    WIDTH = 220  # 22 个字
+
+    @staticmethod
+    def _ass_wrap():
+        from genvideo.render.subtitles_ass import _wrap_text as wrap
+        return wrap
+
+    @staticmethod
+    def _frame_wrap():
+        from genvideo.utils.subtitle_utils import _wrap_text as wrap
+        return wrap
+
+    @pytest.mark.parametrize("char", ["！", "？", "，", "。", "、"])
+    def test_punctuation_never_starts_a_line(self, char):
+        """第 23 个字符是标点时，它挂在第一行末尾，不单独占一行"""
+        text = "字" * 22 + char
+
+        for wrap in (self._frame_wrap(), self._ass_wrap()):
+            lines = wrap(text, self.FONT, self.WIDTH)
+            assert lines == ["字" * 22 + char]
+
+    def test_consecutive_punctuation_stays_together(self):
+        """连续标点（？！）一起挂行末，不会被拆到两行"""
+        text = "字" * 22 + "？！"
+
+        for wrap in (self._frame_wrap(), self._ass_wrap()):
+            assert wrap(text, self.FONT, self.WIDTH) == ["字" * 22 + "？！"]
+
+    def test_normal_break_still_by_width(self):
+        """普通字符照常按宽度折行，行首禁则不影响正常断行"""
+        text = "字" * 45
+
+        for wrap in (self._frame_wrap(), self._ass_wrap()):
+            lines = wrap(text, self.FONT, self.WIDTH)
+            assert [len(line) for line in lines] == [22, 22, 1]
+
+    def test_no_line_starts_with_punctuation_in_real_text(self):
+        """整句真实文本里每一行的首字符都不是禁则标点"""
+        from genvideo.utils.subtitle_utils import NO_LINE_START
+
+        text = "我们需要让理想接受现实检验而不是服从预定理想！这就是关键所在。"
+
+        for wrap in (self._frame_wrap(), self._ass_wrap()):
+            lines = wrap(text, self.FONT, self.WIDTH)
+            assert all(line[0] not in NO_LINE_START for line in lines)
+            assert "".join(lines) == text
+
+    @pytest.mark.parametrize("char", ["「", "“", "（", "《"])
+    def test_opening_quote_never_ends_a_line(self, char):
+        """行尾禁则：第 22 个字是开引号时，它连同一个字一起挪到下一行"""
+        text = "字" * 21 + char + "内容"
+
+        for wrap in (self._frame_wrap(), self._ass_wrap()):
+            lines = wrap(text, self.FONT, self.WIDTH)
+            assert all(line[-1] not in "「“（《" for line in lines)
+            assert lines == ["字" * 21, char + "内容"]
+
+    def test_opening_quote_moved_keeps_text_intact(self):
+        """把开引号挪到下一行不会丢字、也不会产生空行"""
+        text = "他说" + "字" * 19 + "「“刻奇”这个词"
+
+        for wrap in (self._frame_wrap(), self._ass_wrap()):
+            lines = wrap(text, self.FONT, self.WIDTH)
+            assert "".join(lines) == text
+            assert all(line.strip() for line in lines)
+            assert all(line[-1] not in "「“（《" for line in lines)
+
+    def test_both_rules_on_real_text(self):
+        """真实长句里既没有行首标点、也没有行尾开引号"""
+        from genvideo.utils.subtitle_utils import NO_LINE_END, NO_LINE_START
+
+        text = ("回到“刻奇”与非“刻奇”，我觉得最值得保留的是从「非如此不可」"
+                "到「也可不如此」的转变！这才是关键。")
+
+        for wrap in (self._frame_wrap(), self._ass_wrap()):
+            lines = wrap(text, self.FONT, self.WIDTH)
+            assert all(line[0] not in NO_LINE_START for line in lines)
+            assert all(line[-1] not in NO_LINE_END for line in lines)
+            assert "".join(lines) == text

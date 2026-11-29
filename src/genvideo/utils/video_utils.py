@@ -66,6 +66,30 @@ def cover_geometry(img_size, video_size):
     return scale, new_w, new_h
 
 
+def contain_geometry(img_size, video_size):
+    """
+    计算「完整显示」目标尺寸所需的缩放比例与结果尺寸。
+
+    缩放比例取两个方向的较小值，保证图片整个落进目标区域
+    （不足的部分补黑边）。
+
+    参数:
+        img_size (tuple): 图片尺寸 (width, height)
+        video_size (tuple): 目标尺寸 (width, height)
+
+    返回:
+        tuple: (缩放比例, 缩放后宽度, 缩放后高度)
+    """
+    img_w, img_h = img_size
+    video_w, video_h = video_size
+
+    scale = min(video_w / img_w, video_h / img_h)
+    new_w = max(1, int(round(img_w * scale)))
+    new_h = max(1, int(round(img_h * scale)))
+
+    return scale, new_w, new_h
+
+
 def calculate_image_scale(img_size, video_size):
     """
     计算图片缩放比例（兼容旧接口）。
@@ -76,16 +100,17 @@ def calculate_image_scale(img_size, video_size):
     return cover_geometry(img_size, video_size)
 
 
-def fit_frame(image, video_size, position="center", resample=RESAMPLE_STATIC):
+def fit_frame(image, video_size, position="center", resample=RESAMPLE_STATIC, fit="cover"):
     """
-    把一帧图像按「覆盖」方式缩放，再按 position 裁剪到目标尺寸。
+    把一帧图像按 fit 方式适配到目标尺寸（类比 CSS background-size）。
 
     参数:
         image (np.ndarray): 源帧 (H, W, 3) 或 (H, W, 4)
         video_size (tuple): 目标尺寸 (width, height)
-        position (str or tuple): 裁剪位置，支持 center/left/right/top/bottom
+        position (str or tuple): 裁剪位置，仅 cover 使用；支持 center/left/right/top/bottom
             或形如 ("left", "top") 的二元组
         resample: PIL 重采样方式
+        fit (str): cover=裁剪铺满 / contain=完整显示补黑边 / fill=拉伸铺满
 
     返回:
         np.ndarray: (height, width, 3) 的 uint8 帧
@@ -95,6 +120,18 @@ def fit_frame(image, video_size, position="center", resample=RESAMPLE_STATIC):
     src = Image.fromarray(image)
     if src.mode != "RGB":
         src = src.convert("RGB")
+
+    if fit == "contain":
+        _, new_w, new_h = contain_geometry(src.size, (video_w, video_h))
+        if (new_w, new_h) != src.size:
+            src = src.resize((new_w, new_h), resample)
+        canvas = Image.new("RGB", (video_w, video_h), (0, 0, 0))
+        canvas.paste(src, ((video_w - new_w) // 2, (video_h - new_h) // 2))
+        return np.ascontiguousarray(np.asarray(canvas)[:, :, :3])
+
+    if fit == "fill":
+        resized = src if src.size == (video_w, video_h) else src.resize((video_w, video_h), resample)
+        return np.ascontiguousarray(np.asarray(resized)[:, :, :3])
 
     _, new_w, new_h = cover_geometry(src.size, (video_w, video_h))
     if (new_w, new_h) != src.size:

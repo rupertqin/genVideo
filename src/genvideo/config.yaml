@@ -15,8 +15,8 @@ fps: 24                # 帧率；总帧数 = 时长 x fps，直接影响编码�
 #   3:00                      -> 3 分 0 秒
 #   00:03:00                  -> 时:分:秒
 #   00:03:00.250              -> 精确到毫秒
-duration: 00:01:05.250
-# duration: null
+# duration: 00:01:05.250
+duration: null
 transition: 1.0        # 媒体切换过渡时长（秒）
 encoder: auto          # libx264 | h264_videotoolbox | h264_nvenc | ... | auto（自动探测硬编）
 preset: veryfast       # 仅 libx264 生效：ultrafast ... medium ... veryslow
@@ -45,11 +45,13 @@ media:
     # semantic-video 的 SQLite，只读查询（对方项目按数据库服务使用）
     db: /Volumes/T9/code/semantic-video/output/semantic_video.db
     # 向量模型：sentence-transformers 模型名或本地路径（首次使用需下载）
-    model: BAAI/bge-small-zh-v1.5
+    model: BAAI/bge-base-zh-v1.5
     # 截取片段与向量缓存目录（相对项目根目录）
     cache_dir: output/.clips
-
-
+    # 开头几格优先用的影片（videos.id，按格序一一对应）：
+    #   [7, 8] = 第 1 格优先影片 7（昆德拉）、第 2 格优先影片 8（拉康）
+    # 只影响候选排序：该影片没有可用切片（广告过滤/时长不够）时退回正常匹配
+    priority_videos: [7, 8]
 # 图片切换时机（二选一，min_pause / noise_threshold / min_interval 两种模式都生效）
 switch:
   mode: paragraph        # paragraph = 原文稿段落末尾切 | silence = 音频静音段切
@@ -66,7 +68,12 @@ switch:
 # ============ 画面布局参数（layout 选哪个就用哪段）============
 layouts:
   fullscreen:
-    position: center        # 裁剪位置：center / left / right / top / bottom
+    fit: cover              # 画面填充（类比 CSS background-size）：
+                            #   cover   = 裁剪铺满，无黑边（默认）
+                            #   contain = 完整显示，多余部分补黑边
+                            #   fill    = 拉伸铺满，不保持比例
+                            # 切片背景（media.type=database）共用这个值
+    position: center        # 裁剪位置：center / left / right / top / bottom（仅 fit=cover 生效）
 
   card:
     inset: 0.07             # 卡片四周留白，占短边比例（0.07 = 7%）

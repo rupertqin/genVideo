@@ -1,0 +1,367 @@
+"""
+切片画面预检（广告 / 文字卡）
+
+对最终要进视频的切片抽帧做 OCR，一次识别同时判两件事，供选片环节跳过：
+
+    - sample_frames: 在切片时间段内抽帧（PyAV 只解关键帧，避开 4K 源的全帧解码）
+    - ocr_lines: macOS Vision OCR（pyobjc-framework-Vision），带每行的归一化位置
+    - AdScanner: 抽帧 → OCR → 判定，判定结果按切片缓存到 json，重复渲染不重复识别
+
+广告命中规则（任一）：
+    - 强关键词：博彩专用词（娱乐城 / 百家乐 / 投注 / 彩金 …）出现一个即算
+    - 弱关键词：通用推广词（立即下载 / 免费注册 / 扫码 …），同一片段内出现 ≥2 个不同词才算
+
+文字卡（片头/片尾演职员表、章节标题卡）：画面几乎只有居中文字，当背景很违和。
+判据见 is_text_card——按 OCR 行的位置判断，比"画面暗、文字占比小"这类像素阈值稳，
+普通夜景里的亮点不会被误判成文字。
+
+只做判定，不做替换：命中后如何改选由调用方决定（见 generate._pick_candidate）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+from dataclasses import dataclass
+from typing import Iterable, Optional, Sequence, Tuple
+
+from genvideo.utils.clip_utils import ClipInfo
+
+AD_CACHE_NAME = "ad_checks.json"
+
+# 关键词表 / 判定规则版本：改动时递增，让旧缓存失效（v2 起同时缓存文字卡判定）
+KEYWORD_VERSION = "2"
+
+# 单切片最多抽多少帧（关键帧过多时抽稀）
+MAX_FRAMES = 40
+
+# 博彩专用词：命中任意一个直接判广告
+STRONG_KEYWORDS: Tuple[str, ...] = (
+    "博彩", "娱乐城", "赌场", "赌博", "彩票", "投注", "下注", "押注",
+    "百家乐", "老虎机", "六合彩", "时时彩", "棋牌", "真人视讯", "电子游艺",
+    "返水", "首存", "彩金", "爆分", "洗码", "包赢", "高赔率",
+    "葡京", "威尼斯人", "银河娱乐", "太阳城", "免费开户", "注册送",
+)
+
+# 通用推广词：同一片段内命中 ≥2 个不同词才判广告
+# 注意不要放互为子串的词（如「注册」在「免费注册」里），否则一个词就能凑成两个
+WEAK_KEYWORDS: Tuple[str, ...] = (
+    "立即下载", "立即访问", "免费注册", "扫码", "充值", "提现",
+    "首充", "优惠", "领取", "试玩", "官网", "网址", "下载app", "点击",
+    "日赚", "导师", "包赔",
+)
+
+
+# 文字卡（演职员表 / 标题卡）判据：OCR 行都短、都靠近画面中线，且不在底部字幕区
+CARD_LINE_MAX_WIDTH = 0.75            # 单行宽度上限（占画面宽），再宽就是正文/字幕
+CARD_LINES_CENTER_X = (0.15, 0.85)    # 多行卡：每行中心 x 的范围
+CARD_LINES_CENTER_Y = (0.12, 0.86)    # 多行卡：每行中心 y 的范围（底部字幕在 0.9 以下）
+CARD_SINGLE_CENTER_X = 0.18           # 单行卡：中心离中线不超过该比例
+CARD_SINGLE_CENTER_Y = (0.25, 0.75)
+
+# (文字, 中心 x, 中心 y, 宽度)：按画面宽高归一化，y 从上往下
+OcrLine = Tuple[str, float, float, float]
+
+
+@dataclass
+class AdVerdict:
+    """一个切片的画面判定结果"""
+
+    is_ad: bool
+    hits: Tuple[str, ...] = ()
+    frames: int = 0
+    is_card: bool = False
+
+
+def normalize_text(text: str) -> str:
+    """OCR 文本归一化：去空白、转小写（中文不受影响，英文关键词按小写匹配）"""
+    return re.sub(r"\s+", "", text or "").lower()
+
+
+def match_ad_words(texts: Iterable[str]) -> Tuple[str, ...]:
+    """
+    在若干帧的 OCR 文本里找广告关键词。
+
+    参数:
+        texts (Iterable[str]): 各帧 OCR 文本
+
+    返回:
+        tuple[str, ...]: 命中词；空表示未命中
+    """
+    merged = normalize_text("\n".join(texts))
+    if not merged:
+        return ()
+    strong = tuple(word for word in STRONG_KEYWORDS if word in merged)
+    if strong:
+        return strong
+    weak = tuple(word for word in WEAK_KEYWORDS if word in merged)
+    return weak if len(weak) >= 2 else ()
+
+
+def is_text_card(lines: Sequence[OcrLine]) -> bool:
+    """
+    这一帧的 OCR 行是否「只有居中文字」（片头/片尾演职员表、章节标题卡）。
+
+    规则：
+      - 行数 ≥2：每行都不宽于 CARD_LINE_MAX_WIDTH，且每行中心都落在画面中部
+        （横向 0.15~0.85、纵向 0.12~0.86——贴底的台词字幕在 0.9 以下，会被排除）
+      - 行数 =1：文字短且几乎正中（单行标题卡）
+
+    参数:
+        lines (Sequence[OcrLine]): ocr_lines 的结果
+
+    返回:
+        bool: 是否为文字卡
+    """
+    if not lines:
+        return False
+    single = len(lines) == 1
+    for _, center_x, center_y, width in lines:
+        if width > CARD_LINE_MAX_WIDTH:
+            return False
+        if not CARD_LINES_CENTER_Y[0] <= center_y <= CARD_LINES_CENTER_Y[1]:
+            return False
+        if not CARD_LINES_CENTER_X[0] <= center_x <= CARD_LINES_CENTER_X[1]:
+            return False
+        if single:
+            if abs(center_x - 0.5) > CARD_SINGLE_CENTER_X:
+                return False
+            if not CARD_SINGLE_CENTER_Y[0] <= center_y <= CARD_SINGLE_CENTER_Y[1]:
+                return False
+    return True
+
+
+def _thin_frames(frames: list, max_frames: int) -> list:
+    """帧数超过上限时按等间隔抽稀"""
+    if max_frames <= 0 or len(frames) <= max_frames:
+        return frames
+    step = len(frames) / max_frames
+    return [frames[int(index * step)] for index in range(max_frames)]
+
+
+def _decode_at(video_path: str, moment: float) -> list:
+    """解出 moment 之后的第一帧（片段比一个 GOP 还短时兜底用）"""
+    import av
+
+    try:
+        with av.open(video_path) as container:
+            if not container.streams.video:
+                return []
+            stream = container.streams.video[0]
+            time_base = float(stream.time_base)
+            container.seek(int(moment * 1_000_000), backward=True)
+            for frame in container.decode(stream):
+                if frame.pts is not None and float(frame.pts * time_base) >= moment:
+                    return [frame.to_image()]
+    except Exception:
+        return []
+    return []
+
+
+def sample_frames(
+    clip: ClipInfo,
+    max_frames: int = MAX_FRAMES,
+    end: Optional[float] = None,
+) -> list:
+    """
+    从源视频的 [clip.start, end) 抽帧，只解关键帧。
+
+    广告插播一般自带独立关键帧，按关键帧取样既能覆盖广告，又省掉 4K 源的全帧解码
+    （每秒 24~30 帧里只解 1 帧）。片段比一个 GOP 还短时退回解一帧中点。
+
+    参数:
+        clip (ClipInfo): 切片
+        max_frames (int): 单切片最多取多少帧（关键帧过多时抽稀）
+        end (float): 取样区间终点；None 表示到 clip.end
+
+    返回:
+        list[PIL.Image.Image]: 抽到的帧（源文件读不到时为空）
+    """
+    stop = clip.end if end is None else min(end, clip.end)
+    if stop <= clip.start or max_frames <= 0:
+        return []
+
+    import av
+
+    frames: list = []
+    with av.open(clip.video_path) as container:
+        if not container.streams.video:
+            return []
+        stream = container.streams.video[0]
+        stream.codec_context.skip_frame = "NONKEY"
+        time_base = float(stream.time_base)
+        container.seek(int(clip.start * 1_000_000), backward=True)
+        for frame in container.decode(stream):
+            if frame.pts is None:
+                continue
+            moment = float(frame.pts * time_base)
+            if moment < clip.start:
+                continue
+            if moment >= stop:
+                break
+            frames.append(frame.to_image())
+
+    if not frames:
+        frames = _decode_at(clip.video_path, clip.start + (stop - clip.start) / 2)
+    return _thin_frames(frames, max_frames)
+
+
+def ocr_lines(image) -> Tuple[OcrLine, ...]:
+    """
+    对单帧图片做 OCR（macOS Vision，识别中文 + 英文），返回每行的文字与位置。
+
+    位置按画面宽高归一化，y 从上往下（Vision 的 boundingBox 原点在左下，这里翻过来）。
+
+    参数:
+        image (PIL.Image.Image): 待识别帧
+
+    返回:
+        tuple[OcrLine, ...]: (文字, 中心 x, 中心 y, 宽度)
+
+    异常:
+        RuntimeError: 未安装 pyobjc-framework-Vision
+    """
+    try:
+        import Vision
+        from Foundation import NSURL
+    except ImportError as exc:
+        raise RuntimeError(
+            '切片画面预检需要 macOS Vision OCR，请先安装: pip install "genvideo[ocr]"'
+        ) from exc
+
+    handle = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+    path = handle.name
+    handle.close()
+    try:
+        image.save(path, "JPEG", quality=92)
+        request = Vision.VNRecognizeTextRequest.alloc().init()
+        # 快速级别：准确级别（1）在本机对风格化大字输出乱码，快速级别反而读得准
+        request.setRecognitionLevel_(0)
+        request.setRecognitionLanguages_(["zh-Hans", "en-US"])
+        request.setUsesLanguageCorrection_(True)
+        handler = Vision.VNImageRequestHandler.alloc().initWithURL_options_(
+            NSURL.fileURLWithPath_(path), {}
+        )
+        handler.performRequests_error_([request], None)
+        lines = []
+        for observation in request.results() or []:
+            candidates = observation.topCandidates_(1)
+            if not candidates.count():
+                continue
+            box = observation.boundingBox()
+            origin, size = box.origin, box.size
+            lines.append(
+                (
+                    candidates[0].string(),
+                    float(origin.x + size.width / 2),
+                    float(1.0 - (origin.y + size.height / 2)),
+                    float(size.width),
+                )
+            )
+        return tuple(lines)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def ocr_frame(image) -> str:
+    """对单帧图片做 OCR，返回按行拼接的文本（广告词匹配用）"""
+    return "\n".join(line[0] for line in ocr_lines(image))
+
+
+def _clip_key(clip: ClipInfo, end: float) -> str:
+    """缓存 key：关键词版本 + 切片 + 实际取样区间"""
+    return f"{KEYWORD_VERSION}|{clip.clip_id}|{clip.start:.2f}-{end:.2f}"
+
+
+def _load_cache(cache_path: Optional[str]) -> dict:
+    if not cache_path or not os.path.exists(cache_path):
+        return {}
+    try:
+        with open(cache_path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_cache(cache_path: Optional[str], cache: dict) -> None:
+    if not cache_path or not cache:
+        return
+    directory = os.path.dirname(os.path.abspath(cache_path))
+    os.makedirs(directory, exist_ok=True)
+    tmp_path = f"{cache_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(cache, handle, ensure_ascii=False)
+    os.replace(tmp_path, cache_path)
+
+
+class AdScanner:
+    """切片广告识别：抽帧 → OCR → 关键词判定，结果缓存复用"""
+
+    def __init__(
+        self,
+        cache_path: Optional[str] = None,
+        max_frames: int = MAX_FRAMES,
+    ):
+        self.cache_path = cache_path
+        self.max_frames = max_frames
+        self.checked = 0
+        self.cached = 0
+        self._save_warned = False
+        self._cache = _load_cache(cache_path)
+
+    def check(self, clip: ClipInfo, need: Optional[float] = None) -> AdVerdict:
+        """
+        判定切片是否含广告文字 / 是不是只有居中文字的文字卡。
+
+        参数:
+            clip (ClipInfo): 切片
+            need (float): 实际要用的时长（秒）；给定时只检查要进视频的那段，
+                避免因片段尾部的广告丢掉可用的长切片
+
+        返回:
+            AdVerdict: 判定结果（抽帧数为 0 表示没读到画面，不写缓存）
+        """
+        end = clip.start + need if need and 0 < need < clip.duration else clip.end
+        key = _clip_key(clip, end)
+        cached = self._cache.get(key)
+        if cached is not None:
+            self.cached += 1
+            return AdVerdict(
+                bool(cached.get("ad")),
+                tuple(cached.get("hits") or ()),
+                int(cached.get("frames") or 0),
+                bool(cached.get("card")),
+            )
+
+        frames = sample_frames(clip, self.max_frames, end=end)
+        texts = []
+        card_frames = 0
+        for frame in frames:
+            lines = ocr_lines(frame)
+            texts.append("\n".join(line[0] for line in lines))
+            if is_text_card(lines):
+                card_frames += 1
+        hits = match_ad_words(texts)
+        # 过半画面都是文字卡才算：片段里偶尔闪一下标题卡不影响使用
+        is_card = bool(frames) and card_frames * 2 >= len(frames)
+        self.checked += 1
+        if frames:
+            self._cache[key] = {
+                "ad": bool(hits),
+                "card": is_card,
+                "hits": list(hits),
+                "frames": len(frames),
+            }
+            try:
+                _save_cache(self.cache_path, self._cache)
+            except OSError as exc:
+                # 缓存只是省时间，写不进去不能中断生成（如磁盘满）
+                if not self._save_warned:
+                    print(f"提示: 广告判定缓存写入失败（{exc}），本次不缓存，继续生成")
+                    self._save_warned = True
+        return AdVerdict(bool(hits), hits, len(frames), is_card)

@@ -97,13 +97,15 @@ def _find_serif_font():
 @register_layout("fullscreen")
 def fullscreen_layout(source, video_size, duration, options=None):
     """
-    全屏铺满：图片覆盖式缩放 + 居中裁剪（当前默认行为）。
+    全屏铺满：按 fit 方式适配画面。
 
     options:
-        position (str): 裁剪位置（center/left/right/top/bottom 等），默认 center
+        fit (str): cover=裁剪铺满（默认）/ contain=完整显示补黑边 / fill=拉伸铺满
+        position (str): 裁剪位置（center/left/right/top/bottom 等），仅 cover 生效
     """
-    position = (options or {}).get("position", "center")
-    frame = fit_frame(source, video_size, position=position)
+    options = options or {}
+    position = options.get("position", "center")
+    frame = fit_frame(source, video_size, position=position, fit=options.get("fit", "cover"))
     return lambda t: frame
 
 

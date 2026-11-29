@@ -22,6 +22,12 @@ from genvideo.utils.media_utils import (
     MediaItem,
     MediaType,
 )
+from genvideo.utils.ad_guard import AD_CACHE_NAME, AdScanner
+from genvideo.utils.preview_utils import (
+    PreviewItem,
+    PreviewSkipped,
+    build_preview,
+)
 from genvideo.utils.clip_utils import (
     EMBEDDING_CACHE_NAME,
     ClipInfo,
@@ -51,6 +57,8 @@ from genvideo.utils.subtitle_utils import (
 from genvideo.utils.layouts import get_layout, list_layouts
 from genvideo.config import (
     VideoSize,
+    FIT_DESCRIPTIONS,
+    parse_fit,
     parse_video_size,
     print_available_sizes,
     load_config,
@@ -79,13 +87,202 @@ LEGACY_MEDIA_DIRS = ("media", "images")
 LEGACY_AUDIO_DIRS = (".", "media")
 
 
+def _pick_candidate(options, need, scanner, index, total, used_ids=()):
+    """
+    按得分顺序挑一个「不是广告、不是文字卡、没用过且时长够用」的切片。
+
+    优先级：没用过且够长 → 没用过但偏短（交给 cut_clip 循环填充）→ 只能复用一个
+    干净片段（库里可用片段不够时）→ 全部候选都是广告时退回最高分，保证视频照常生成。
+
+    参数:
+        options (list[tuple[ClipInfo, float]]): 该格的候选（按得分降序）
+        need (float): 该格需要的时长（秒）
+        scanner (AdScanner): 广告识别器
+        index (int): 格序号（0 起，仅用于打印）
+        total (int): 总格数
+        used_ids (set[str]): 前面格子已经用掉的 clip_id（尽量避免重复画面）
+
+    返回:
+        ((clip, score, looped), 跳过的 [(clip, AdVerdict)], 是否全部候选都是广告)
+    """
+    used = set(used_ids)
+    fresh = None      # 没用过的干净候选（第一个，可能偏短）
+    reused = None     # 用过但干净的候选，仅在没有未用候选时兜底
+    skipped = []
+    for clip, score in options:
+        verdict = scanner.check(clip, need=need)
+        if verdict.frames == 0:
+            print(f"  提示: clip {clip.clip_id} 抽帧失败，未做画面预检")
+        if verdict.is_ad:
+            skipped.append((clip, verdict))
+            print(
+                f"  格 {index + 1}/{total}: 跳过疑似广告 clip {clip.clip_id}"
+                f"（命中 {'/'.join(verdict.hits)}，源 {clip.start:.1f}-{clip.end:.1f}s）"
+            )
+            continue
+        if verdict.is_card:
+            skipped.append((clip, verdict))
+            print(
+                f"  格 {index + 1}/{total}: 跳过文字卡 clip {clip.clip_id}"
+                f"（画面只有居中文字，源 {clip.start:.1f}-{clip.end:.1f}s）"
+            )
+            continue
+        if clip.clip_id in used:
+            if reused is None:
+                reused = (clip, score, clip.duration < need)
+            continue
+        if fresh is None:
+            fresh = (clip, score, clip.duration < need)
+        if clip.duration >= need:
+            # 只有「先前那个候选确实偏短」才提示改选，避免同一 clip 自己跟自己比
+            if fresh is not None and fresh[0].duration < need:
+                shorter = fresh[0]
+                print(
+                    f"  格 {index + 1}/{total}: 候选 clip {shorter.clip_id} 仅 "
+                    f"{shorter.duration:.1f}s < 需 {need:.1f}s，改用 clip {clip.clip_id}"
+                )
+            return (clip, score, False), skipped, False
+
+    if fresh is not None:
+        return fresh, skipped, False
+
+    if reused is not None:
+        print(
+            f"  格 {index + 1}/{total}: 没有没用过的候选，复用 clip {reused[0].clip_id}"
+        )
+        return reused, skipped, False
+
+    clip, score = options[0]
+    print(
+        f"  警告: 格 {index + 1}/{total} 全部候选都疑似广告，仍使用 clip {clip.clip_id}"
+        f"（保持生成进度）"
+    )
+    return (clip, score, clip.duration < need), skipped, True
+
+
+def _prioritize_options(options, priority_videos, index, total):
+    """
+    开头几格的候选按「指定影片」重排：该影片的切片排到最前面，其余照旧跟在后面。
+
+    只改顺序、不改规则——广告过滤、时长不足、片段去重仍由 _pick_candidate 决定，
+    该影片没有可用切片（库里没这条、都被广告过滤掉）时就是正常匹配的结果。
+
+    参数:
+        options (list[tuple[ClipInfo, float]]): 该格的候选（按得分降序）
+        priority_videos (Sequence[int]): 按格序排列的优先影片 id，如 [7, 8]
+        index (int): 格序号（0 起）
+        total (int): 总格数
+
+    返回:
+        list[tuple[ClipInfo, float]]: 重排后的候选
+    """
+    if index >= len(priority_videos):
+        return options
+    video_id = priority_videos[index]
+    preferred = [item for item in options if item[0].video_id == video_id]
+    if not preferred:
+        print(f"  格 {index + 1}/{total}: 优先影片 {video_id} 没有可用切片，退回正常匹配")
+        return options
+    print(
+        f"  格 {index + 1}/{total}: 优先影片 {video_id}"
+        f"（{preferred[0][0].video_name or preferred[0][0].video_path}，候选 {len(preferred)} 条）"
+    )
+    return preferred + [item for item in options if item[0].video_id != video_id]
+
+
+def _prefer_orientation(candidates, stage_size):
+    """
+    候选按「横竖版与成片一致」优先：横屏成片（HD_1080P）优先挑横版切片，
+    竖屏成片（PORTRAIT_1080P）优先挑竖版切片。
+
+    只重排候选顺序，广告过滤、时长不足、片段去重规则都不变；同向切片用完后
+    照常落到异向切片，不会因为找不到同向切片而卡住。
+
+    参数:
+        candidates (list[list[tuple[ClipInfo, float]]]): 每格的候选（按得分降序）
+        stage_size (tuple[int, int]): 成片尺寸 (宽, 高)
+
+    返回:
+        list[list[tuple[ClipInfo, float]]]: 重排后的候选
+    """
+    stage_landscape = int(stage_size[0]) >= int(stage_size[1])
+
+    def _same_orientation(clip):
+        # 尺寸未知的切片不参与取舍，留在原来的得分位置
+        if clip.video_width <= 0 or clip.video_height <= 0:
+            return True
+        return (clip.video_width >= clip.video_height) == stage_landscape
+
+    reordered = []
+    for options in candidates:
+        same = [item for item in options if _same_orientation(item[0])]
+        if len(same) == len(options):
+            reordered.append(options)
+            continue
+        reordered.append(same + [item for item in options if not _same_orientation(item[0])])
+    return reordered
+
+
+def _prefer_unused_films(options, used_videos):
+    """
+    把「已经用过的影片」的候选挪到后面，优先选还没出现过的影片。
+
+    宁可用相关性更低的未用影片，也不要整片反复出现同一部片的画面——
+    实测纯按得分选，49 段旁白只用到 10/55 部影片、最多一个切片被用 4 次。
+    只重排顺序（各组内部仍按得分降序），不淘汰任何候选：未用影片的候选
+    用完（或全被广告预检跳过）时照常落回已用影片，不会卡住。
+
+    参数:
+        options (list[tuple[ClipInfo, float]]): 该格的候选（按得分降序）
+        used_videos (set[int]): 前面格子已经用过的影片 id
+
+    返回:
+        list[tuple[ClipInfo, float]]: 重排后的候选（未用影片在前）
+    """
+    if not used_videos:
+        return options
+    fresh = [item for item in options if item[0].video_id not in used_videos]
+    if not fresh:
+        return options
+    return fresh + [item for item in options if item[0].video_id in used_videos]
+
+
+def _one_line(text, limit=120):
+    """多行描述压成一行（超长截断），用于控制台日志"""
+    flat = " ".join((text or "").split())
+    return flat if len(flat) <= limit else flat[:limit] + "…"
+
+
+def _log_chosen_clip(index, total, start, end, item):
+    """打印一格选中的切片：影片、源区间、标签、描述全部摊开"""
+    clip = item["clip"]
+    note = "，循环填充" if item["looped"] else ""
+    print(
+        f"  格 {index + 1}/{total}: {start:.2f}-{end:.2f}s ← clip {clip.clip_id}"
+        f"（得分 {item['score']:.3f}，源 {clip.duration:.1f}s{note}）"
+    )
+    print(
+        f"      影片: {clip.video_name or os.path.basename(clip.video_path)}"
+        f"  源区间: {clip.start:.2f}-{clip.end:.2f}s"
+        f"  内容: {clip.content or '-'}"
+        f"  标签: {'/'.join(clip.tags) or '-'}"
+    )
+    print(f"      描述: {_one_line(clip.description)}")
+
+
 def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache_dir,
-                            stage_size, fps, transition_duration, encoder="auto"):
+                            stage_size, fps, transition_duration, encoder="auto",
+                            preview_dir=None, audio_path=None, fit="cover",
+                            priority_videos=()):
     """
     每个格子的字幕文字 → 匹配 semantic-video 切片 → 截取成背景视频。
 
     参数:
         encoder (str): 切片段编码器；``auto`` 表示探测硬件编码器
+        preview_dir (str): 给定则额外产出预览（HTML + 快剪视频）
+        audio_path (str): 音频路径（仅用于预览页页头）
+        fit (str): 画面填充方式 cover/contain/fill（与 fullscreen 布局同义）
+        priority_videos (Sequence[int]): 开头几格优先用的影片 id，按格序对应
 
     返回:
         list[MediaItem]: 与格子一一对应的视频媒体
@@ -108,24 +305,81 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
     cache_path = os.path.join(clip_cache_dir, EMBEDDING_CACHE_NAME)
     candidates = rank_clips(texts, clips, clip_model, cache_path=cache_path, needs=needs)
 
+    # 横版成片优先挑横版切片、竖版成片优先挑竖版切片（只重排，不淘汰）
+    candidates = _prefer_orientation(candidates, stage_size)
+    stage_landscape = stage_size[0] >= stage_size[1]
+    same_orientation = sum(
+        1
+        for clip in clips
+        if clip.video_width > 0
+        and clip.video_height > 0
+        and (clip.video_width >= clip.video_height) == stage_landscape
+    )
+    print(
+        f"  横竖版: 成片 {stage_size[0]}x{stage_size[1]}"
+        f"（{'横屏' if stage_landscape else '竖屏'}），"
+        f"优先{'横' if stage_landscape else '竖'}版切片"
+        f"（同向 {same_orientation}/{len(clips)} 条）"
+    )
+
     print("切片匹配:")
+    scanner = AdScanner(cache_path=os.path.join(clip_cache_dir, AD_CACHE_NAME))
     chosen = []
+    ad_skipped = 0
+    card_skipped = 0
+    fallbacks = 0
+    skipped_records = []
+    used_ids = set()
+    used_videos = set()
+    reused_count = 0
+    same_film_count = 0
     for index, options in enumerate(candidates):
         need = needs[index]
-
-        # 时长够用的候选优先；首选不够就顺着得分往下找，全都不够才循环填充
-        clip, score = options[0]
-        looped = clip.duration < need
-        if looped:
-            for candidate, candidate_score in options[1:]:
-                if candidate.duration >= need:
-                    print(
-                        f"  格 {index + 1}/{total}: 首选 clip {clip.clip_id} 仅 {clip.duration:.1f}s"
-                        f" < 需 {need:.1f}s，改用次选 clip {candidate.clip_id}"
-                    )
-                    clip, score, looped = candidate, candidate_score, False
-                    break
+        # 先按「影片没出现过」重排，再套用用户指定的优先影片（显式配置优先）
+        options = _prefer_unused_films(options, used_videos)
+        options = _prioritize_options(options, priority_videos, index, total)
+        (clip, score, looped), skipped, fallback = _pick_candidate(
+            options, need, scanner, index, total, used_ids=used_ids
+        )
+        if clip.clip_id in used_ids:
+            reused_count += 1
+        if clip.video_id in used_videos:
+            same_film_count += 1
+        used_ids.add(clip.clip_id)
+        used_videos.add(clip.video_id)
+        fallbacks += 1 if fallback else 0
+        for skipped_clip, verdict in skipped:
+            if verdict.is_ad:
+                ad_skipped += 1
+            else:
+                card_skipped += 1
+            skipped_records.append(
+                PreviewSkipped(
+                    index=index,
+                    clip_id=skipped_clip.clip_id,
+                    film=skipped_clip.video_name or os.path.basename(skipped_clip.video_path),
+                    hits=verdict.hits,
+                    start=skipped_clip.start,
+                    end=skipped_clip.end,
+                    reason="疑似广告" if verdict.is_ad else "文字卡",
+                )
+            )
         chosen.append({"clip": clip, "score": score, "need": need, "looped": looped})
+
+    print(
+        f"画面预检: 抽帧 {scanner.checked} 个片段（缓存命中 {scanner.cached} 个），"
+        f"跳过 {ad_skipped} 个疑似广告"
+        + (f"、{card_skipped} 个文字卡" if card_skipped else "")
+        + (f"，{fallbacks} 个格子全部候选疑似广告（仍按最高分使用）" if fallbacks else "")
+    )
+    print(
+        f"片段去重: {total} 格用了 {len(used_ids)} 个不同片段"
+        + (f"，{reused_count} 格复用已用片段（候选都撞过了）" if reused_count else "，无重复")
+    )
+    print(
+        f"影片去重: 用了 {len(used_videos)} 部影片"
+        + (f"，{same_film_count} 格只能复用已用影片（候选都撞过了）" if same_film_count else "，无重复")
+    )
 
     # 同一 clip 被多个格子选中时只从源视频转码一次（取最长需求作母版），
     # 其余格子从母版派生——避免反复解码 4K 源，这是切片阶段的主要耗时
@@ -134,26 +388,21 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         indexes = [i for i, item in enumerate(chosen) if item["clip"].clip_id == clip_id]
         clip = chosen[indexes[0]]["clip"]
         master_need = max(chosen[i]["need"] for i in indexes)
-        master = clip_cache_path(clip_cache_dir, clip, master_need, stage_size, fps)
-        cut_clip(clip, master, master_need, stage_size, fps, encoder=encoder)
+        master = clip_cache_path(clip_cache_dir, clip, master_need, stage_size, fps, fit)
+        cut_clip(clip, master, master_need, stage_size, fps, encoder=encoder, fit=fit)
         for i in indexes:
             need = chosen[i]["need"]
             if abs(need - master_need) < 1e-6:
                 destinations[i] = master
             else:
-                dst = clip_cache_path(clip_cache_dir, clip, need, stage_size, fps)
+                dst = clip_cache_path(clip_cache_dir, clip, need, stage_size, fps, fit)
                 cut_clip_from_master(master, dst, need, fps)
                 destinations[i] = dst
 
     media_items = []
     for index, item in enumerate(chosen):
         start, end = change_points[index], change_points[index + 1]
-        note = "，循环填充" if item["looped"] else ""
-        print(
-            f"  格 {index + 1}/{total}: {start:.2f}-{end:.2f}s ← clip {item['clip'].clip_id}"
-            f"（得分 {item['score']:.3f}，{item['clip'].content or '-'}，"
-            f"源 {item['clip'].duration:.1f}s{note}）"
-        )
+        _log_chosen_clip(index, total, start, end, item)
         media_items.append(
             MediaItem(
                 path=destinations[index],
@@ -161,6 +410,38 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
                 name=f"clip_{item['clip'].clip_id}",
             )
         )
+
+    if preview_dir:
+        preview_items = [
+            PreviewItem(
+                index=index,
+                total=total,
+                start=change_points[index],
+                end=change_points[index + 1],
+                clip_path=destinations[index],
+                clip_id=item["clip"].clip_id,
+                score=item["score"],
+                film=item["clip"].video_name or os.path.basename(item["clip"].video_path),
+                content=item["clip"].content or "",
+                source_duration=item["clip"].duration,
+                looped=item["looped"],
+                description=item["clip"].description,
+                text=texts[index],
+                tags=item["clip"].tags,
+            )
+            for index, item in enumerate(chosen)
+        ]
+        page_path, video_path = build_preview(
+            preview_items,
+            preview_dir,
+            stage_size,
+            skipped=skipped_records,
+            audio_path=audio_path or "",
+            duration=change_points[-1],
+        )
+        print(f"预览页面: {page_path}")
+        if video_path:
+            print(f"预览视频: {video_path}")
     return media_items
 
 
@@ -191,7 +472,8 @@ def create_slideshow(media_items, audio_path, output_path,
                      min_pause=0.70, noise_threshold=-35.0, min_interval=5.0,
                      media_type="dir", clip_db=None,
                      clip_model=DEFAULT_MEDIA_DATABASE["model"],
-                     clip_cache_dir=DEFAULT_MEDIA_DATABASE["cache_dir"]):
+                     clip_cache_dir=DEFAULT_MEDIA_DATABASE["cache_dir"],
+                     preview_dir=None, clip_fit="cover", clip_priority_videos=()):
     """
     创建新版 MoviePy 的混合媒体轮播视频
 
@@ -221,6 +503,9 @@ def create_slideshow(media_items, audio_path, output_path,
         clip_db (str): semantic-video 的 SQLite 路径（media.type=database 时必填）
         clip_model (str): 向量模型名称或本地路径
         clip_cache_dir (str): 截取片段与向量缓存目录
+        preview_dir (str): 给定则只出选片预览（HTML + 快剪视频）并直接返回，不渲染成片
+        clip_fit (str): 切片背景的画面填充方式 cover/contain/fill
+        clip_priority_videos (Sequence[int]): 开头几格优先用的影片 id（media.database.priority_videos）
 
     内部实现适配 v2.x API
     """
@@ -298,7 +583,10 @@ def create_slideshow(media_items, audio_path, output_path,
             print("提示: 切片背景固定用 ffmpeg 滤镜链渲染，忽略 backend 参数")
             backend = "ffmpeg"
         if layout_name != "fullscreen":
-            print(f"提示: 切片背景按 fullscreen 铺满渲染，layout={layout_name} 的参数不生效")
+            print(
+                f"提示: 切片背景固定按 fullscreen 渲染（fit={clip_fit}），"
+                f"layout={layout_name} 的参数不生效"
+            )
         if subtitle_cues is None:
             cue_path = script_srt_path or subtitle_path
             subtitle_cues = load_subtitles(cue_path) if cue_path else []
@@ -313,8 +601,15 @@ def create_slideshow(media_items, audio_path, output_path,
             fps,
             transition_duration,
             encoder=encoder,
+            preview_dir=preview_dir,
+            audio_path=audio_path,
+            fit=clip_fit,
+            priority_videos=clip_priority_videos,
         )
         print(f"[计时] 切片截取: {time.time() - _t_clip:.1f}s")
+        if preview_dir:
+            print("预览模式: 只输出选片预览，不渲染成片")
+            return
 
     n_media = len(media_items)
     controller = SlideshowController(media_items, change_points)
@@ -520,6 +815,8 @@ def main(argv=None):
     parser.add_argument('--backend', default=CFG.get("backend", "frame"),
                         help='渲染后端: frame（MoviePy 逐帧，支持视频/动画）| ffmpeg（滤镜链，仅图片，更快）'
                              f' (config.yaml: backend = {CFG.get("backend", "frame")})')
+    parser.add_argument('--preview', action='store_true',
+                        help='只做选片与广告过滤，输出预览（output/preview/index.html + clips_preview.mp4），不渲染成片')
     parser.add_argument('--subtitles', dest='subtitles', default=sub_cfg["path"],
                         help='字幕文件路径 (默认: 自动查找与音频同名的 .srt)')
     parser.add_argument('--no-subtitles', dest='subtitles_enabled', action='store_false',
@@ -549,6 +846,14 @@ def main(argv=None):
     # 切片库配置（media.type=database 时使用）
     database_user = {k: v for k, v in (media_cfg.get("database") or {}).items() if v is not None}
     DATABASE_CFG = merge_config(DEFAULT_MEDIA_DATABASE, database_user)
+
+    # 开头几格优先用的影片：按格序一一对应，取不到就退回正常匹配
+    CLIP_PRIORITY_VIDEOS = []
+    for value in DATABASE_CFG.get("priority_videos") or []:
+        try:
+            CLIP_PRIORITY_VIDEOS.append(int(value))
+        except (TypeError, ValueError):
+            print(f"警告: media.database.priority_videos 里的 `{value}` 不是影片 ID，已忽略")
 
     media_items = []
     IMAGE_DIR = None
@@ -687,6 +992,17 @@ def main(argv=None):
     if LAYOUT_NAME in ("card", "hero") and not LAYOUT_OPTIONS.get("title"):
         LAYOUT_OPTIONS["title"] = os.path.splitext(os.path.basename(AUDIO_PATH))[0]
 
+    # 画面填充方式：fullscreen 与切片背景共用一个值（切片固定按 fullscreen 渲染）
+    try:
+        FULLSCREEN_FIT = parse_fit(
+            (CFG.get("layouts", {}).get("fullscreen", {}) or {}).get("fit")
+        )
+    except ValueError as error:
+        print(f"错误: {error}")
+        raise SystemExit(1)
+    if LAYOUT_NAME == "fullscreen":
+        LAYOUT_OPTIONS["fit"] = FULLSCREEN_FIT
+
     ENCODER = resolve_encoder(args.encoder)
 
     try:
@@ -720,6 +1036,8 @@ def main(argv=None):
     print(f"  过渡时长: {args.transition} 秒")
     print(f"  动画效果: {'启用（随机）' if random_animation else '禁用'}")
     print(f"  画面布局: {LAYOUT_NAME}")
+    if LAYOUT_NAME == "fullscreen" or MEDIA_TYPE == "database":
+        print(f"  画面填充: {FULLSCREEN_FIT}（{FIT_DESCRIPTIONS[FULLSCREEN_FIT]}）")
     if SUBTITLE_PATH:
         print(f"  字幕文件: {SUBTITLE_PATH}")
     elif args.subtitles_enabled:
@@ -742,6 +1060,8 @@ def main(argv=None):
     print(f"  渲染后端: {args.backend}")
     if MEDIA_TYPE == "database":
         print(f"  素材类型: database（切片库 {DATABASE_CFG['db']}，模型 {DATABASE_CFG['model']}）")
+        if CLIP_PRIORITY_VIDEOS:
+            print(f"  优先影片: 前 {len(CLIP_PRIORITY_VIDEOS)} 格 {CLIP_PRIORITY_VIDEOS}")
     else:
         print("  素材类型: dir（本地素材轮播）")
     if SWITCH_MODE == "silence":
@@ -754,6 +1074,17 @@ def main(argv=None):
         f"相邻间隔 >= {SWITCH_OPTIONS['min_interval']}s"
     )
     print("=" * 60)
+
+    # 选片预览：只看最终选中的切片，不渲染成片
+    PREVIEW_DIR = None
+    if args.preview:
+        if MEDIA_TYPE != "database":
+            print("提示: --preview 只对 media.type=database 生效，已忽略")
+        else:
+            PREVIEW_DIR = os.path.join(
+                os.path.dirname(os.path.abspath(args.output)), "preview"
+            )
+            print(f"  预览输出: {PREVIEW_DIR}")
 
     start_time = time.time()
 
@@ -782,6 +1113,9 @@ def main(argv=None):
         clip_db=DATABASE_CFG["db"],
         clip_model=DATABASE_CFG["model"],
         clip_cache_dir=DATABASE_CFG["cache_dir"],
+        preview_dir=PREVIEW_DIR,
+        clip_fit=FULLSCREEN_FIT,
+        clip_priority_videos=CLIP_PRIORITY_VIDEOS,
         **SWITCH_OPTIONS,
     )
 
@@ -791,9 +1125,15 @@ def main(argv=None):
     seconds = elapsed_time % 60
 
     print("=" * 60)
-    print(f"✓ 视频生成完成！")
-    print(f"  总耗时: {minutes} 分 {seconds:.2f} 秒")
-    print(f"  输出文件: {args.output}")
+    if PREVIEW_DIR:
+        print(f"✓ 预览生成完成！")
+        print(f"  总耗时: {minutes} 分 {seconds:.2f} 秒")
+        print(f"  预览页面: {os.path.join(PREVIEW_DIR, 'index.html')}")
+        print(f"  预览视频: {os.path.join(PREVIEW_DIR, 'clips_preview.mp4')}")
+    else:
+        print(f"✓ 视频生成完成！")
+        print(f"  总耗时: {minutes} 分 {seconds:.2f} 秒")
+        print(f"  输出文件: {args.output}")
     print("=" * 60)
 
 

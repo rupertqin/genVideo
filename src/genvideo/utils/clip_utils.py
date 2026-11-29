@@ -23,6 +23,7 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 
 from genvideo.render.encoder import build_ffmpeg_encode_args, resolve_encoder
+from genvideo.utils.fit_utils import fit_filter
 from genvideo.utils.subtitle_utils import SubtitleCue
 
 # 需要的最小表集合（其余表用于补标签，缺失不影响主流程）
@@ -31,7 +32,11 @@ REQUIRED_TABLES = ("videos", "scenes")
 EMBEDDING_CACHE_NAME = "embeddings.npz"
 
 # 切片段缓存版本：编码参数/文件名规则变化时递增，避免复用旧片导致新参数不生效
-CLIP_CACHE_VERSION = "v2"
+CLIP_CACHE_VERSION = "v4"
+
+# 「只有标签没有描述」的占位描述：这类切片没有可用语义，向量只是「无」的含义，
+# 却会跟任意格子凑出中等相似度（片尾字幕这类反倒容易命中），必须当描述为空处理
+PLACEHOLDER_DESCRIPTIONS = {"无", "none", "n/a", "null"}
 
 
 @dataclass
@@ -46,6 +51,10 @@ class ClipInfo:
     description: str
     content: Optional[str] = None
     tags: Tuple[str, ...] = ()
+    video_name: str = ""
+    video_id: int = 0
+    video_width: int = 0
+    video_height: int = 0
 
 
 def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
@@ -87,7 +96,8 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
         rows = connection.execute(
             """
             SELECT s.id AS scene_id, s.video_id, s.idx,
-                   v.path, s.start, s.end, s.description, s.content
+                   v.path, v.name, v.width, v.height,
+                   s.start, s.end, s.description, s.content
             FROM scenes s
             JOIN videos v ON v.id = s.video_id
             ORDER BY s.video_id, s.idx
@@ -108,7 +118,7 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
     exists_cache = {}
     for row in rows:
         description = (row["description"] or "").strip()
-        if not description:
+        if not description or description.lower() in PLACEHOLDER_DESCRIPTIONS:
             skipped["empty_description"] += 1
             continue
 
@@ -134,13 +144,17 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
                 description=description,
                 content=row["content"],
                 tags=tuple(tag_map.get(row["scene_id"], ())),
+                video_name=row["name"] or os.path.basename(video_path),
+                video_id=int(row["video_id"]),
+                video_width=int(row["width"] or 0),
+                video_height=int(row["height"] or 0),
             )
         )
 
     print(f"切片库: {db_path}")
     print(
         f"  记录 {len(rows)} 条，可用 {len(clips)} 条"
-        f"（跳过: 描述为空 {skipped['empty_description']} / "
+        f"（跳过: 描述为空/占位 {skipped['empty_description']} / "
         f"时间无效 {skipped['bad_time']} / 源文件缺失 {skipped['missing_file']}）"
     )
     if not clips:
@@ -209,6 +223,18 @@ def _description_key(model_name: str, clip: ClipInfo) -> str:
     return f"{model_name}|{clip.clip_id}|{digest}"
 
 
+def _pick_device() -> str:
+    """编码设备：Apple Silicon 用 MPS（比 CPU 快 2~2.5 倍），其余平台回退 CPU"""
+    try:
+        import torch
+    except ImportError:
+        return "cpu"
+    backend = getattr(torch.backends, "mps", None)
+    if backend is not None and backend.is_available():
+        return "mps"
+    return "cpu"
+
+
 def _load_encoder(model_name: str):
     """加载 sentence-transformers 编码器（缺少依赖/模型时给出可执行提示）"""
     try:
@@ -219,7 +245,7 @@ def _load_encoder(model_name: str):
         ) from exc
 
     try:
-        return SentenceTransformer(model_name)
+        return SentenceTransformer(model_name, device=_pick_device())
     except Exception as exc:
         raise RuntimeError(
             f"加载向量模型失败: {model_name}"
@@ -249,14 +275,24 @@ def _load_cache(cache_path: Optional[str]) -> dict:
         return {}
 
 
-def _save_cache(cache_path: Optional[str], cache: dict) -> None:
-    """写回 npz 向量缓存"""
+def _save_cache(cache_path: Optional[str], cache: dict, model_name: Optional[str] = None) -> None:
+    """写回 npz 向量缓存
+
+    npz 只能存同维度的二维数组，而缓存 key 带模型名（``模型|切片|指纹``），
+    换模型后旧模型的向量会和新向量混在同一个 dict 里，vstack 会因维度不一致报错。
+    所以给了 model_name 时只写当前模型的条目，旧模型的向量随本次覆盖丢弃
+    （切回旧模型时按需重新编码即可）。
+    """
     if not cache_path or not cache:
+        return
+    prefix = f"{model_name}|" if model_name else ""
+    items = [(key, vec) for key, vec in cache.items() if key.startswith(prefix)]
+    if not items:
         return
     directory = os.path.dirname(os.path.abspath(cache_path))
     os.makedirs(directory, exist_ok=True)
-    keys = np.array(list(cache.keys()))
-    vectors = np.vstack([cache[key] for key in keys])
+    keys = np.array([key for key, _ in items])
+    vectors = np.vstack([vec for _, vec in items])
     np.savez_compressed(cache_path, keys=keys, vecs=vectors)
 
 
@@ -285,7 +321,7 @@ def _similarity_scores(
         vectors = _encode(encoder, [clip.description for _, clip in missing])
         for (_, clip), vector in zip(missing, vectors):
             cache[_description_key(model_name, clip)] = vector
-        _save_cache(cache_path, cache)
+        _save_cache(cache_path, cache, model_name)
 
     clip_vectors = np.vstack([cache[_description_key(model_name, clip)] for clip in clips])
     segment_vectors = _encode(encoder, texts)
@@ -386,12 +422,13 @@ def clip_cache_path(
     duration: float,
     stage_size: Tuple[int, int],
     fps: int,
+    fit: str = "cover",
 ) -> str:
-    """片段缓存路径（同一格、同尺寸、同帧率重复渲染直接复用）"""
+    """片段缓存路径（同一格、同尺寸、同帧率、同填充方式重复渲染直接复用）"""
     width, height = stage_size
     name = (
         f"{CLIP_CACHE_VERSION}_{clip.clip_id}_{clip.start:.2f}_{clip.end:.2f}"
-        f"_{duration:.2f}_{width}x{height}_{int(fps)}.mp4"
+        f"_{duration:.2f}_{width}x{height}_{int(fps)}_{fit}.mp4"
     )
     return os.path.join(cache_dir, name)
 
@@ -436,6 +473,111 @@ def _matches_stage(path: str, stage_size: Tuple[int, int], fps: int) -> bool:
     ) <= 0.01
 
 
+# 源片自带黑边（letterbox / pillarbox）探测：cover 只能裁掉「缩放后多出来的部分」，
+# 源片自己刻进画面的黑边会被等比放大后留在画面里，所以截取前先测出四边宽度再裁掉。
+BAR_THRESHOLD = 16   # 行/列最大像素值低于它才算纯黑（暗场景的颗粒噪声一般高于此值）
+BAR_SAMPLES = 15     # 沿全片均匀采样的帧数
+BAR_TOLERANCE = 2    # 判「多数帧一致」的像素容差
+BAR_MIN_PX = 8       # 窄于它的黑边不处理（不值得裁，也可能只是暗画面）
+BAR_MARGIN = 6       # 有损编码会在黑边内侧留几像素渐变，多裁一点避免残留细边
+BAR_MIN_AREA = 0.5   # 裁完至少保留一半画面，否则视为误判（整片压暗）
+
+_BAR_CACHE: dict = {}
+
+
+def _edge_bars(frame, threshold: int = BAR_THRESHOLD) -> Tuple[int, int, int, int]:
+    """单帧四边连续纯黑的行/列数，返回 (上, 下, 左, 右)"""
+    row_max = frame.max(axis=(1, 2))
+    col_max = frame.max(axis=(0, 2))
+    return (
+        int((row_max < threshold).cumprod().sum()),
+        int((row_max[::-1] < threshold).cumprod().sum()),
+        int((col_max < threshold).cumprod().sum()),
+        int((col_max[::-1] < threshold).cumprod().sum()),
+    )
+
+
+def _consensus(values: Sequence[int], tolerance: int = BAR_TOLERANCE) -> int:
+    """
+    多帧采样取「多数帧一致」的那一档黑边宽度。
+
+    暗场景偶尔整帧发黑会让个别帧测出很大的假黑边：取中位数，并要求至少一半
+    帧落在中位数 ±tolerance 内，不满足就当成没有黑边。
+    """
+    ordered = sorted(values)
+    median = ordered[len(ordered) // 2]
+    agree = sum(1 for value in values if abs(value - median) <= tolerance)
+    return median if agree * 2 >= len(values) else 0
+
+
+def detect_source_bars(video_path: str) -> Tuple[int, int, int, int]:
+    """
+    探测源片自带黑边（沿全片均匀采样），返回 (上, 下, 左, 右) 像素。
+
+    读不到视频时返回全 0（不裁），按路径缓存，同一次运行只测一次。
+    """
+    cached = _BAR_CACHE.get(video_path)
+    if cached is not None:
+        return cached
+
+    counts: List[Tuple[int, int, int, int]] = []
+    try:
+        import av
+
+        with av.open(video_path) as container:
+            stream = container.streams.video[0]
+            time_base = float(stream.time_base)
+            # mkv/webm 的 stream.duration 常为 None，回退到容器的总时长
+            duration = float(stream.duration * time_base) if stream.duration else 0.0
+            if duration <= 0 and container.duration:
+                duration = float(container.duration) / av.time_base
+            if duration > 0:
+                for index in range(BAR_SAMPLES):
+                    target = duration * (index + 0.5) / BAR_SAMPLES
+                    container.seek(int(target * 1_000_000), backward=True)
+                    # 取 seek 落点后的第一帧即可：多解到精确时间点要从前一个关键帧
+                    # 逐帧解码（4K 源每点多花 2 秒），黑边又是全片固定的，不值得。
+                    for frame in container.decode(stream):
+                        counts.append(_edge_bars(frame.to_ndarray(format="rgb24")))
+                        break
+    except Exception:
+        counts = []
+
+    bars: Tuple[int, int, int, int] = (0, 0, 0, 0)
+    if counts:
+        bars = tuple(_consensus([count[i] for count in counts]) for i in range(4))
+        bars = tuple(0 if value < BAR_MIN_PX else value + BAR_MARGIN for value in bars)
+    _BAR_CACHE[video_path] = bars
+    return bars
+
+
+def _source_crop(video_path: str) -> Optional[Tuple[int, int, int, int]]:
+    """
+    cover 用的源片裁切框 (宽, 高, x, y)；无黑边时返回 None。
+
+    裁后宽高与偏移都取偶数，避免 yuv420p 编码报错。
+    """
+    bars = detect_source_bars(video_path)
+    if not any(bars):
+        return None
+    probe = _probe_video(video_path)
+    if not probe:
+        return None
+
+    width, height, _ = probe
+    top, bottom, left, right = bars
+    crop_w = width - left - right
+    crop_h = height - top - bottom
+    if crop_w <= 0 or crop_h <= 0 or crop_w * crop_h < BAR_MIN_AREA * width * height:
+        return None
+    return (
+        crop_w - crop_w % 2,
+        crop_h - crop_h % 2,
+        left - left % 2,
+        top - top % 2,
+    )
+
+
 def _encode_args(encoder: str, fps: int) -> List[str]:
     """转码参数：只留主视频流、统一帧率、去音轨；编码器可用硬件加速"""
     args = [
@@ -468,6 +610,7 @@ def cut_clip(
     fps: int,
     ffmpeg: Optional[str] = None,
     encoder: str = "auto",
+    fit: str = "cover",
 ) -> str:
     """
     从源视频按 [start, end) 截取片段，转码到目标尺寸并去掉音轨。
@@ -482,6 +625,7 @@ def cut_clip(
         fps (int): 目标帧率
         ffmpeg (str): ffmpeg 可执行文件；None 时自动查找
         encoder (str): 编码器；``auto`` 表示探测硬件编码器（探测不到回退 libx264）
+        fit (str): 画面填充方式 cover/contain/fill（与 fullscreen 的 fit 同义）
 
     返回:
         str: dst_path
@@ -493,8 +637,15 @@ def cut_clip(
     exe = ffmpeg or _ffmpeg_exe()
     width, height = stage_size
 
+    # cover 前先裁掉源片自带黑边，否则黑边会随缩放留在画面里
+    src_crop = _source_crop(clip.video_path) if fit == "cover" else None
+
     # 源已是目标分辨率/帧率：直接复制码流，省掉一次全片解码 + 转码
-    if clip.duration >= duration and _matches_stage(clip.video_path, stage_size, fps):
+    if (
+        src_crop is None
+        and clip.duration >= duration
+        and _matches_stage(clip.video_path, stage_size, fps)
+    ):
         _run_ffmpeg(
             [
                 exe, "-hide_banner", "-loglevel", "error", "-y",
@@ -513,10 +664,7 @@ def cut_clip(
         )
         return dst_path
 
-    video_filter = (
-        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height}"
-    )
+    video_filter = fit_filter(width, height, fit, src_crop=src_crop)
     # 只保留主视频流：源片常带章节与字幕/数据流，MoviePy 解析章节会报错
     encode_args = _encode_args(_resolve_encoder(encoder), fps)
 

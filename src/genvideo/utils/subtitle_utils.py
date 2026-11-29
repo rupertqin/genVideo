@@ -248,6 +248,16 @@ def find_default_font() -> Optional[str]:
 # 需要处理的标点：逗号和句号（含中英文），其余（？ ！ 等）保留
 PUNCT_COMMA_PERIOD = "，,。."
 
+# 行首禁则：这些字符不能出现在一行开头（否则「！」这类标点会独自占一行）
+NO_LINE_START = frozenset(
+    "，。、；：？！）］｝」』】》〉”’…—·,.;:?!)]}%"
+)
+
+# 行尾禁则：开引号/开括号不能留在一行末尾（否则内容换行了、引号还挂在上一行）
+NO_LINE_END = frozenset(
+    "（［｛「『【《〈“‘([{<"
+)
+
 
 def normalize_punctuation(text: str) -> str:
     """
@@ -263,6 +273,10 @@ def normalize_punctuation(text: str) -> str:
 def _wrap_text(text: str, font, max_width: float) -> List[str]:
     """
     按像素宽度把文本折行（中文按字符折，英文按整词尽力折）。
+
+    遵守行首禁则（:data:`NO_LINE_START`）：标点不另起一行，否则刚好卡在行宽
+    边界时会看到「！」这类标点独自占一行。
+    遵守行尾禁则（:data:`NO_LINE_END`）：开引号/开括号不留在行末，提前一位断行。
     """
     lines: List[str] = []
     for paragraph in text.split("\n"):
@@ -273,6 +287,13 @@ def _wrap_text(text: str, font, max_width: float) -> List[str]:
         for char in paragraph:
             if not current or font.getlength(current + char) <= max_width:
                 current += char
+            elif char in NO_LINE_START:
+                # 行首禁则：标点挂在当前行末（允许略微超出行宽），不单独起行
+                current += char
+            elif len(current) > 1 and current[-1] in NO_LINE_END:
+                # 行尾禁则：把行末的开引号/开括号一起挪到下一行行首
+                lines.append(current[:-1])
+                current = current[-1] + char
             else:
                 lines.append(current)
                 current = char

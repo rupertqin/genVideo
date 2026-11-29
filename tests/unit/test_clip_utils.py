@@ -113,6 +113,21 @@ class TestLoadClips:
 
         assert [clip.description for clip in clips] == ["可用切片"]
 
+    def test_skips_placeholder_description(self, tmp_path):
+        """只有标签没有描述（描述写成「无」）的切片没有可用语义，参与匹配只会乱命中"""
+        db_path = _make_db(
+            tmp_path,
+            [
+                (0, 10.0, 20.0, "可用切片", "b_roll"),
+                (1, 20.0, 98.0, "无", "b_roll"),
+                (2, 98.0, 108.0, " None ", "b_roll"),
+            ],
+        )
+
+        clips = load_clips(db_path)
+
+        assert [clip.description for clip in clips] == ["可用切片"]
+
     def test_missing_db_raises(self, tmp_path):
         """数据库文件不存在时抛出 FileNotFoundError"""
         with pytest.raises(FileNotFoundError):
@@ -229,6 +244,30 @@ class TestMatchClips:
         match_clips(["讲到雾中的马"], self._clips(), "m", cache_path=cache_file, encoder=second)
         assert second.calls == [["讲到雾中的马"]]  # 只剩格子文本
 
+    def test_switch_model_does_not_mix_dimensions(self, tmp_path):
+        """换模型后缓存只留新模型的向量，不因维度不同写回失败"""
+        cache_file = str(tmp_path / "emb.npz")
+        old = _FakeEncoder({
+            "马在雾中拉车": np.array([1.0, 0.0], dtype=np.float32),
+            "一个人在房间里读书": np.array([0.0, 1.0], dtype=np.float32),
+            "讲到雾中的马": np.array([1.0, 0.0], dtype=np.float32),
+        })
+        match_clips(["讲到雾中的马"], self._clips(), "old-model", cache_path=cache_file, encoder=old)
+
+        new = _FakeEncoder({
+            "马在雾中拉车": np.array([1.0, 0.0, 0.0], dtype=np.float32),
+            "一个人在房间里读书": np.array([0.0, 1.0, 0.0], dtype=np.float32),
+            "讲到雾中的马": np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        })
+        results = match_clips(
+            ["讲到雾中的马"], self._clips(), "new-model", cache_path=cache_file, encoder=new
+        )
+
+        assert results[0][0].clip_id == "1-0"
+        data = np.load(cache_file, allow_pickle=False)
+        assert data["vecs"].shape == (2, 3)
+        assert all(str(key).startswith("new-model|") for key in data["keys"])
+
     def test_empty_inputs(self):
         """没有切片时报错，没有文本时返回空"""
         with pytest.raises(ValueError):
@@ -326,6 +365,20 @@ class TestCutClip:
         assert "scale=320:180:force_original_aspect_ratio=increase,crop=320:180" in command
         assert "-t 5.000" in command
 
+    def test_contain_fit_pads_black(self, tmp_path, monkeypatch):
+        """fit=contain：不裁剪，缩到框内后补黑边"""
+        calls = []
+        monkeypatch.setattr(clip_utils.subprocess, "run",
+                            lambda cmd, **kw: calls.append(cmd) or type("R", (), {"returncode": 0, "stderr": ""})())
+
+        cut_clip(self._clip(20.0), str(tmp_path / "out.mp4"), 5.0, (320, 180), 10,
+                 ffmpeg="ffmpeg", encoder="libx264", fit="contain")
+
+        command = " ".join(calls[0])
+        assert "force_original_aspect_ratio=decrease" in command
+        assert "pad=320:180" in command and "color=black" in command
+        assert "crop=320:180" not in command
+
     def test_hardware_encoder_replaces_libx264(self, tmp_path, monkeypatch):
         """显式指定硬件编码器时不再用 libx264 veryfast"""
         calls = []
@@ -355,6 +408,23 @@ class TestCutClip:
         assert "-c copy" in command
         assert "-vf" not in command and "scale=" not in command
         assert "-t 5.000" in command
+
+    def test_bars_are_cropped_before_cover(self, tmp_path, monkeypatch):
+        """源片自带黑边：cover 前先裁掉，且不能走「直接复制码流」的捷径"""
+        calls = []
+        monkeypatch.setattr(clip_utils.subprocess, "run",
+                            lambda cmd, **kw: calls.append(cmd) or type("R", (), {"returncode": 0, "stderr": ""})())
+        monkeypatch.setattr(clip_utils, "_matches_stage", lambda path, size, fps: True)
+        monkeypatch.setattr(clip_utils, "detect_source_bars", lambda path: (120, 120, 0, 0))
+        monkeypatch.setattr(clip_utils, "_probe_video", lambda path: (1920, 1080, 24.0))
+
+        cut_clip(self._clip(20.0), str(tmp_path / "out.mp4"), 5.0, (320, 180), 10,
+                 ffmpeg="ffmpeg", encoder="libx264")
+
+        assert len(calls) == 1
+        command = " ".join(calls[0])
+        assert "-c copy" not in command
+        assert "-vf crop=1920:840:0:120,scale=320:180:" in command
 
     def test_short_clip_loops_via_concat(self, tmp_path, monkeypatch):
         """片段偏短：先切整段再 concat 重复（避免 -stream_loop 从文件头循环）"""
@@ -392,6 +462,48 @@ class TestCutClip:
                      ffmpeg="ffmpeg", encoder="libx264")
 
 
+class TestSourceBars:
+    """源片自带黑边探测：cover 前先裁掉，否则黑边会被等比放大后留在画面里"""
+
+    def test_edge_bars_counts_letterbox(self):
+        frame = np.full((100, 200, 3), 128, dtype=np.uint8)
+        frame[:10] = 0
+        frame[-15:] = 0
+        assert clip_utils._edge_bars(frame) == (10, 15, 0, 0)
+
+    def test_edge_bars_counts_pillarbox(self):
+        frame = np.full((100, 200, 3), 128, dtype=np.uint8)
+        frame[:, :20] = 0
+        frame[:, -12:] = 0
+        assert clip_utils._edge_bars(frame) == (0, 0, 20, 12)
+
+    def test_consensus_drops_dark_scene_outliers(self):
+        """暗场景偶尔整帧发黑测出的假黑边，不该带动结果"""
+        assert clip_utils._consensus([262] * 11 + [1005, 927, 534, 900]) == 262
+
+    def test_consensus_requires_majority(self):
+        """样本各说各话（明暗交替的片子）时保守地当没有黑边"""
+        assert clip_utils._consensus([0, 400, 800, 1200]) == 0
+
+    def test_source_crop_evens_edges(self, monkeypatch):
+        monkeypatch.setattr(clip_utils, "detect_source_bars", lambda path: (0, 0, 245, 271))
+        monkeypatch.setattr(clip_utils, "_probe_video", lambda path: (1920, 1080, 24.0))
+
+        assert clip_utils._source_crop("x") == (1404, 1080, 244, 0)
+
+    def test_source_crop_none_without_bars(self, monkeypatch):
+        monkeypatch.setattr(clip_utils, "detect_source_bars", lambda path: (0, 0, 0, 0))
+
+        assert clip_utils._source_crop("x") is None
+
+    def test_source_crop_rejects_absurd_bars(self, monkeypatch):
+        """裁完不足一半画面：判定为误判（整片压暗），不裁"""
+        monkeypatch.setattr(clip_utils, "detect_source_bars", lambda path: (0, 0, 600, 700))
+        monkeypatch.setattr(clip_utils, "_probe_video", lambda path: (1920, 1080, 24.0))
+
+        assert clip_utils._source_crop("x") is None
+
+
 class TestCutClipFromMaster:
     """cut_clip_from_master：从母版派生短片段（不再解码源片、不做缩放）"""
 
@@ -425,10 +537,17 @@ class TestClipCachePath:
     """clip_cache_path：缓存命名"""
 
     def test_name_contains_key_fields(self, tmp_path):
-        """文件名包含切片、区间、时长、尺寸与帧率"""
+        """文件名包含切片、区间、时长、尺寸、帧率与填充方式"""
         path = clip_cache_path(str(tmp_path), TestCutClip._clip(9.0), 5.0, (320, 180), 24)
 
-        assert path.endswith("1-0_120.00_129.00_5.00_320x180_24.mp4")
+        assert path.endswith("1-0_120.00_129.00_5.00_320x180_24_cover.mp4")
+
+    def test_name_contains_fit(self, tmp_path):
+        """填充方式不同不能复用同一份缓存"""
+        cover = clip_cache_path(str(tmp_path), TestCutClip._clip(9.0), 5.0, (320, 180), 24, "cover")
+        contain = clip_cache_path(str(tmp_path), TestCutClip._clip(9.0), 5.0, (320, 180), 24, "contain")
+
+        assert cover != contain and contain.endswith("_contain.mp4")
 
     def test_name_has_version_prefix(self, tmp_path):
         """带缓存版本前缀：编码参数变化后旧片不会被误用"""

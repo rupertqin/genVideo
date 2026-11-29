@@ -160,9 +160,12 @@ DEFAULT_CONFIG = {
             # semantic-video 的 SQLite（只读）；设为 null 时 media.type=database 会明确报错
             "db": None,
             # 向量模型（sentence-transformers 名称或本地路径）
-            "model": "BAAI/bge-small-zh-v1.5",
+            "model": "BAAI/bge-base-zh-v1.5",
             # 截取片段与向量缓存目录（相对项目根目录）
             "cache_dir": "output/.clips",
+            # 开头几格优先用的影片（videos.id），按格序一一对应：
+            # [7, 8] = 第 1 格优先影片 7、第 2 格优先影片 8；取不到就退回正常匹配
+            "priority_videos": [],
         },
     },
     # ---- 视频输出 ----
@@ -178,7 +181,7 @@ DEFAULT_CONFIG = {
     # 画面布局：layout 选组件名，layouts 是各组件的参数
     "layout": "fullscreen",
     "layouts": {
-        "fullscreen": {"position": "center"},
+        "fullscreen": {"position": "center", "fit": "cover"},
         "card": {
             "inset": 0.07,
             "radius": 40,
@@ -300,6 +303,38 @@ _DURATION_UNITS = {
     "m": 60.0, "min": 60.0, "mins": 60.0, "minute": 60.0, "minutes": 60.0,
     "h": 3600.0, "hr": 3600.0, "hrs": 3600.0, "hour": 3600.0, "hours": 3600.0,
 }
+
+# 画面填充方式（类比 CSS background-size），fullscreen 布局与切片背景共用
+FIT_MODES = ("cover", "contain", "fill")
+
+FIT_DESCRIPTIONS = {
+    "cover": "裁剪铺满（默认，无黑边）",
+    "contain": "完整显示，多余部分补黑边",
+    "fill": "拉伸铺满（不保持比例）",
+}
+
+
+def parse_fit(value):
+    """
+    校验画面填充方式。
+
+    参数:
+        value (str): cover / contain / fill；None 视为 cover
+
+    返回:
+        str: 规范化后的取值
+
+    异常:
+        ValueError: 取值不在允许范围内
+    """
+    if value is None:
+        return "cover"
+    fit = str(value).strip().lower()
+    if fit not in FIT_MODES:
+        options = " / ".join(f"{mode}（{FIT_DESCRIPTIONS[mode]}）" for mode in FIT_MODES)
+        raise ValueError(f"未知的 fit 取值 `{value}`，可用: {options}")
+    return fit
+
 
 _DURATION_UNIT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-z]+)")
 

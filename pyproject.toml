@@ -38,6 +38,10 @@ dev = [
 clips = [
     "sentence-transformers>=3.0",
 ]
+# 切片广告过滤（抽帧 OCR）：macOS Vision
+ocr = [
+    "pyobjc-framework-Vision>=10.0; sys_platform == 'darwin'",
+]
 
 [project.scripts]
 genvideo = "genvideo.generate:main"

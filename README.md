@@ -469,8 +469,9 @@ media:
   type: dir                        # dir（本地素材轮播，默认）| database（semantic-video 切片库）
   database:                        # type=database 时生效（见「切片背景」章节）
     db: /path/to/semantic_video.db # semantic-video 的 SQLite（只读）
-    model: BAAI/bge-small-zh-v1.5  # 向量模型名或本地路径
+    model: BAAI/bge-base-zh-v1.5   # 向量模型名或本地路径
     cache_dir: output/.clips       # 截取片段与向量缓存
+    priority_videos: []            # 开头几格优先用的影片（videos.id，按格序对应）：[7, 8] = 格 1 用影片 7、格 2 用影片 8
 
 subtitle:
   enabled: true          # 是否叠加字幕
@@ -542,6 +543,12 @@ python -m genvideo
 - **固定走 `ffmpeg` 滤镜链**：切片路径不再逐帧合成，`backend` 参数被忽略（传 `frame` 只会打印提示），
   成片一次性编码，字幕由 libass 整轨烧录。
 - **画面按 fullscreen 铺满**：切片会缩放到成片尺寸并裁切（cover），`card` / `hero` 的布局参数不生效。
+- **开头指定影片**：`media.database.priority_videos` 按格序写影片 id（如 `[7, 8]`），第 1 格优先用影片 7、
+  第 2 格优先用影片 8。它只把该影片的切片提到候选最前面，广告过滤 / 时长不足 / 片段去重规则照旧；
+  该影片没有可用切片时自动退回正常匹配，日志会打印每格的优先结果。
+- **横竖版跟随 `size`**：横屏成片（`HD_1080P` 等）优先挑横版切片，竖屏成片（`PORTRAIT_1080P`）优先挑竖版切片；
+  判断依据是源片尺寸（`videos.width/height`），只重排候选、不淘汰，同向切片用完后照常落到异向切片。
+  尺寸未知的切片不参与取舍。
 - **片段时长**：切片比格子短则循环填满，长了则截断；截取结果与向量都存在 `media.database.cache_dir`，
   同一格重复渲染直接复用（缓存文件名带版本前缀，编码参数变化后旧片不会被误用）。
   同一 clip 被多个格子选中时只从源片转码一次（生成长度足够的「母版」），其余格子从母版派生。
@@ -558,6 +565,26 @@ python -m genvideo
   逐帧后端（`frame`）同一条片约 73 分 34 秒，即渲染环节快了约 40 倍（≈167~187 fps vs 4.65 fps）。
 - **匹配质量**：分数是余弦相似度，中文小模型下 0.4~0.6 属正常区间；想更准可以换更大的模型
   （`media.database.model` 支持任意 sentence-transformers 模型名或本地路径）。
+- **画面预检（广告 / 文字卡）**：每格候选按得分从高到低检查，抽帧 OCR 后判两件事——
+  命中博彩/推广关键词（广告）或画面只有居中文字（片头片尾演职员表、章节标题卡）都跳过，改用下一个候选；
+  全部候选都命中时仍用最高分那个，保证视频照常生成。判定结果按切片缓存在 `ad_checks.json`，
+  重复渲染不重复识别。
+
+### 预览选中的片段
+
+渲染成片之前先看选片，不进入渲染：
+
+```bash
+python -m genvideo --preview
+```
+
+产出 `output/preview/`：
+
+- `index.html`：每格一张卡片——影片名、源区间、得分、内容、标签、描述、3 张缩略图，以及可点播的片段
+- `clips_preview.mp4`：每格取开头 1.5 秒硬切拼成的快剪片（无转场、无字幕、无音轨），用来感受节奏
+
+预览只读 `cache_dir` 里已经切好的片段，不重新解码源片；被画面预检（广告 / 文字卡）跳过的候选会列在页面末尾。
+仅对 `media.type: database` 生效。
 
 ### 画面布局组件
 
@@ -568,6 +595,24 @@ python -m genvideo
 |---|---|
 | `fullscreen` | 全屏铺满：图片覆盖式缩放 + 居中裁剪（默认） |
 | `card` | 卡片式：背景模糊压暗铺满 + 前景留边圆角卡片（不铺满）+ 标题 |
+
+`fullscreen` 的画面适配方式由 `fit` 控制（类比 CSS `background-size`），
+切片背景（`media.type: database`）共用同一个值：
+
+```yaml
+layouts:
+  fullscreen:
+    fit: cover            # cover=裁剪铺满（默认，无黑边）
+                          # contain=完整显示，多余部分补黑边
+                          # fill=拉伸铺满，不保持比例
+    position: center      # 裁剪位置，仅 fit=cover 生效
+```
+
+`card` / `hero` 的前景图固定按 cover 取景，不受 `fit` 影响。
+
+切片背景用 `cover` 时，会先探测并裁掉源片自带的黑边（letterbox / pillarbox）。
+源片自己刻进画面的黑边不会被 cover 裁掉——宽高比与成片一致时（比如 16:9 片源
+里画着 2.39:1 画面），放大后黑边原样留在画面里。
 
 ```yaml
 layout: card             # fullscreen | card

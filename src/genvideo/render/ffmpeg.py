@@ -21,6 +21,7 @@ from typing import List, Optional, Sequence, Tuple
 from genvideo.render.encoder import build_ffmpeg_encode_args, _ffmpeg_candidates
 from genvideo.render.progress import default_progress_printer, parse_ffmpeg_progress
 from genvideo.render.subtitles_ass import build_ass, escape_filter_path, resolve_font
+from genvideo.utils.fit_utils import fit_filter
 from genvideo.utils.layouts import render_layout_static
 from genvideo.utils.media_utils import ensure_parent_dir, MediaType
 
@@ -100,6 +101,7 @@ def render_slideshow_ffmpeg(
             bg_path=bg_path,
             mask_path=mask_path,
             hero_rect=static["hero_rect"],
+            fit=(layout_options or {}).get("fit") or "cover",
         )
         ensure_parent_dir(output_path)
         print("ffmpeg 命令:", " ".join(command))
@@ -218,6 +220,7 @@ def _build_command(
     bg_path: Optional[str],
     mask_path: Optional[str],
     hero_rect: Tuple[int, int, int, int],
+    fit: str = "cover",
 ) -> List[str]:
     """组装完整 ffmpeg 命令（背景/段落输入 + filter_complex + 音频 + 编码）。"""
     n = len(durations)
@@ -255,6 +258,7 @@ def _build_command(
         durations, media_items, size, fps, transition, ass_path, fontsdir,
         img_base=img_base, mask_idx=mask_idx, has_bg=has_bg,
         has_mask=mask_path is not None, hero_rect=hero_rect,
+        fit=fit,
     )]
     command += ["-map", "[vout]"]
     command += ["-map", f"{audio_idx}:a:0"]
@@ -285,6 +289,7 @@ def _build_filter_complex(
     has_bg: bool,
     has_mask: bool,
     hero_rect: Tuple[int, int, int, int],
+    fit: str = "cover",
 ) -> str:
     """
     生成 filter_complex 字符串。
@@ -311,20 +316,18 @@ def _build_filter_complex(
             )
             continue
 
-        cover = (
-            f"[{src_idx}:v]scale={hw}:{hh}:force_original_aspect_ratio=increase,"
-            f"crop={hw}:{hh},setsar=1"
-        )
+        # 卡片/hero 的前景图固定按 cover 取景；fullscreen 才跟随 fit 配置
+        source = f"[{src_idx}:v]{fit_filter(hw, hh, 'cover' if has_bg else fit)}"
         if has_bg:
             if has_mask:
-                parts.append(f"{cover},format=rgba[imgc{i}]")
+                parts.append(f"{source},format=rgba[imgc{i}]")
                 parts.append(f"[imgc{i}][{mask_idx}:v]alphamerge[imga{i}]")
                 parts.append(f"[{i}:v][imga{i}]overlay={hx}:{hy}[seg{i}]")
             else:
-                parts.append(f"{cover}[imgc{i}]")
+                parts.append(f"{source}[imgc{i}]")
                 parts.append(f"[{i}:v][imgc{i}]overlay={hx}:{hy}[seg{i}]")
         else:
-            parts.append(f"{cover},format=yuv420p[seg{i}]")
+            parts.append(f"{source},format=yuv420p[seg{i}]")
 
     # 串段：无转场用 concat；有转场用 xfade 链
     if transition <= 0 or n == 1:

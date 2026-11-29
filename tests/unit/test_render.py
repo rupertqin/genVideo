@@ -142,6 +142,23 @@ class TestBuildFilterComplex:
         assert "null[vout]" in fc
         assert "overlay" not in fc and "alphamerge" not in fc
 
+    def test_fullscreen_contain_pads_black(self):
+        fc = self._build([3.0], fit="contain", **self._fullscreen())
+        assert "force_original_aspect_ratio=decrease" in fc
+        assert "pad=1920:1080" in fc and "color=black" in fc
+        assert "crop=1920:1080" not in fc
+
+    def test_fullscreen_fill_stretches(self):
+        fc = self._build([3.0], fit="fill", **self._fullscreen())
+        assert "scale=1920:1080,setsar=1" in fc
+        assert "crop=" not in fc and "pad=" not in fc
+
+    def test_hero_ignores_fit(self):
+        """card/hero 的前景图固定 cover，不受 fullscreen 的 fit 影响"""
+        fc = self._build([3.0], fit="contain", **self._hero_fade())
+        assert "pad=" not in fc
+        assert "force_original_aspect_ratio=increase" in fc
+
     def test_hero_fade_alphamerge_overlay(self):
         fc = self._build([3.0], **self._hero_fade())
         assert "scale=1152:1080" in fc
