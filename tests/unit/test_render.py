@@ -114,6 +114,25 @@ class TestClampTransition:
         assert ffmpeg_mod._clamp_transition(0.0, [3.0, 5.0]) == 0.0
 
 
+class TestJoinTransitions:
+    """逐接缝转场：格内硬切、格间转场（切片段接续换镜时用）"""
+
+    def test_uniform_when_no_override(self):
+        assert ffmpeg_mod._join_transitions([3.0, 5.0, 4.0], 1.0) == [1.0, 1.0]
+
+    def test_override_zero_is_hard_cut(self):
+        assert ffmpeg_mod._join_transitions([3.0, 2.0, 4.0], 1.0, [0.0, 1.0]) == [0.0, 1.0]
+
+    def test_override_clamped_by_neighbour_segments(self):
+        assert ffmpeg_mod._join_transitions([1.0, 5.0], 1.0, [3.0]) == [pytest.approx(0.99)]
+
+    def test_short_override_falls_back_to_uniform(self):
+        assert ffmpeg_mod._join_transitions([3.0, 3.0, 3.0], 1.0, [0.0]) == [1.0, 1.0]
+
+    def test_single_segment_has_no_join(self):
+        assert ffmpeg_mod._join_transitions([3.0], 1.0) == []
+
+
 class TestBuildFilterComplex:
     @staticmethod
     def _media(count, media_type=MediaType.IMAGE):
@@ -184,6 +203,17 @@ class TestBuildFilterComplex:
         assert "xfade=transition=fade:duration=1.0000:offset=3.0000" in fc
         assert "xfade=transition=fade:duration=1.0000:offset=8.0000" in fc
 
+    def test_mixed_hard_cut_and_xfade(self):
+        """格内硬切 + 格间转场：concat 与 xfade 混用，offset 仍按段时长累加"""
+        fc = self._build(
+            [3.0, 2.0, 4.0], transition=1.0, transitions=[0.0, 1.0], **self._fullscreen()
+        )
+        assert "concat=n=2:v=1:a=0" in fc
+        assert "[c1]" in fc
+        # concat 之后要恢复时间基，否则接 xfade 会报 timebase 不匹配
+        assert "settb=expr=1/24" in fc
+        assert "xfade=transition=fade:duration=1.0000:offset=5.0000" in fc
+
     def test_video_segment_normalizes_rate_and_timebase(self):
         """视频段要重置 PTS 再定帧率，否则 xfade 取不到常量帧率"""
         fc = self._build([3.0], media_type=MediaType.VIDEO, fps=24, **self._fullscreen())
@@ -234,3 +264,13 @@ class TestBuildCommand:
         command = self._command(self._media(2), [2.0, 3.0])
         assert command[command.index("audio.m4a") - 1] == "-i"
         assert "-map" in command and "2:a:0" in command
+
+    def test_transition_override_shortens_segment_input(self):
+        """接缝是硬切（0）时，该段输入不该再多截一段转场冗余"""
+        command = ffmpeg_mod._build_command(
+            self._media(2, MediaType.VIDEO), [2.0, 3.0], "audio.m4a", "out.mp4",
+            [1920, 1080], 24, 1.0, None, None, "libx264", "veryfast", "5000k",
+            None, None, (0, 0, 1920, 1080), transitions=[0.0],
+        )
+        index = command.index("/tmp/m0.mp4")
+        assert command[index - 3:index] == ["-t", "2.0000", "-i"]

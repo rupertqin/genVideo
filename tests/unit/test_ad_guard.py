@@ -6,15 +6,19 @@ ad_guard.py 的单元测试（切片广告过滤）
 - is_text_card：居中多行/单行文字判成文字卡，贴底字幕、宽行、偏心行不误判
 - AdScanner：抽帧区间只取实际要用的那段、判定结果写缓存、二次调用不重复识别
 - _pick_candidate：跳过广告/文字卡改选次选、全候选都是广告时退回最高分不中断
+- _extend_chain：一格时长不够时按得分接续下一镜，跳过广告/文字卡/用过的片段
 - _prioritize_options：开头几格把指定影片（videos.id）的切片提到候选最前面
 - _prefer_orientation：横版成片优先挑横版切片、竖版成片优先挑竖版切片
 """
 import json
 
+import pytest
+
 from genvideo.utils import ad_guard
 from genvideo.utils.ad_guard import AdScanner, AdVerdict, is_text_card, match_ad_words
 from genvideo.utils.clip_utils import ClipInfo
 from genvideo.generate import (
+    _extend_chain,
     _pick_candidate,
     _prefer_orientation,
     _prefer_unused_films,
@@ -234,10 +238,10 @@ class TestPickCandidate:
     def test_skips_ad_and_takes_next(self, capsys):
         ad, good = _clip("1-37"), _clip("2-91", 100.0, 140.0)
         scanner = _FakeScanner(ad_ids={"1-37"})
-        (clip, score, looped), skipped, fallback = _pick_candidate(
-            [(ad, 0.92), (good, 0.81)], 10.0, scanner, 0, 3
+        (clip, score), skipped, fallback = _pick_candidate(
+            [(ad, 0.92), (good, 0.81)], scanner, 0, 3
         )
-        assert clip.clip_id == "2-91" and score == 0.81 and not looped
+        assert clip.clip_id == "2-91" and score == 0.81
         assert [c.clip_id for c, _ in skipped] == ["1-37"]
         assert fallback is False
         assert "疑似广告" in capsys.readouterr().out
@@ -245,45 +249,45 @@ class TestPickCandidate:
     def test_skips_text_card_and_takes_next(self, capsys):
         """文字卡（演职员表）和广告一样被跳过，改选后面的干净候选"""
         card, good = _clip("6-275", 3481.0, 3817.0), _clip("6-100", 1000.0, 1040.0)
-        (clip, score, looped), skipped, fallback = _pick_candidate(
-            [(card, 0.90), (good, 0.51)], 30.0, _FakeScanner(card_ids={"6-275"}), 0, 3
+        (clip, score), skipped, fallback = _pick_candidate(
+            [(card, 0.90), (good, 0.51)], _FakeScanner(card_ids={"6-275"}), 0, 3
         )
 
-        assert clip.clip_id == "6-100" and score == 0.51 and looped is False
+        assert clip.clip_id == "6-100" and score == 0.51
         assert [c.clip_id for c, _ in skipped] == ["6-275"] and fallback is False
         assert "文字卡" in capsys.readouterr().out
 
-    def test_no_change_message_when_top_is_long_enough(self, capsys):
-        clip = _clip("7-1", 0.0, 30.0)
-        (picked, _, looped), skipped, fallback = _pick_candidate(
-            [(clip, 0.9)], 10.0, _FakeScanner(), 0, 1
-        )
-        assert picked.clip_id == "7-1" and looped is False
-        assert skipped == [] and fallback is False
-        assert "改用 clip" not in capsys.readouterr().out
-
-    def test_prefers_clean_long_enough(self, capsys):
+    def test_takes_top_candidate_regardless_of_length(self):
+        """第一镜按内容相关度取，不再优先「够长」的候选（长度不够由接续补）"""
         clean_short = _clip("3-1", 0.0, 5.0)
         clean_long = _clip("3-2", 0.0, 20.0)
-        (clip, _, looped), _, _ = _pick_candidate(
-            [(clean_short, 0.9), (clean_long, 0.8)], 10.0, _FakeScanner(), 0, 1
+        (clip, score), _, _ = _pick_candidate(
+            [(clean_short, 0.9), (clean_long, 0.8)], _FakeScanner(), 0, 1
         )
-        assert clip.clip_id == "3-2" and looped is False
-        assert "改用 clip 3-2" in capsys.readouterr().out
+
+        assert clip.clip_id == "3-1" and score == 0.9
+
+    def test_skips_blip_clip_when_longer_available(self):
+        """不到 MIN_SHOT_SECONDS 的切片单独成镜会闪帧，有够长的候选就不选它"""
+        blip = _clip("5-1", 0.0, 0.4)
+        normal = _clip("5-2", 0.0, 8.0)
+        (clip, _), _, _ = _pick_candidate([(blip, 0.9), (normal, 0.8)], _FakeScanner(), 0, 1)
+
+        assert clip.clip_id == "5-2"
 
     def test_avoids_already_used_clip(self):
         used_clip = _clip("2-51", 100.0, 140.0)
         fresh = _clip("4-109", 10.0, 30.0)
-        (clip, score, looped), skipped, fallback = _pick_candidate(
-            [(used_clip, 0.9), (fresh, 0.8)], 10.0, _FakeScanner(), 0, 3, used_ids={"2-51"}
+        (clip, score), skipped, fallback = _pick_candidate(
+            [(used_clip, 0.9), (fresh, 0.8)], _FakeScanner(), 0, 3, used_ids={"2-51"}
         )
-        assert clip.clip_id == "4-109" and score == 0.8 and not looped
+        assert clip.clip_id == "4-109" and score == 0.8
         assert skipped == [] and fallback is False
 
     def test_reuses_when_no_fresh_candidate(self, capsys):
         used_clip = _clip("2-51", 100.0, 140.0)
-        (clip, _, _), _, _ = _pick_candidate(
-            [(used_clip, 0.9)], 10.0, _FakeScanner(), 0, 3, used_ids={"2-51"}
+        (clip, _), _, _ = _pick_candidate(
+            [(used_clip, 0.9)], _FakeScanner(), 0, 3, used_ids={"2-51"}
         )
         assert clip.clip_id == "2-51"
         assert "复用 clip 2-51" in capsys.readouterr().out
@@ -291,20 +295,70 @@ class TestPickCandidate:
     def test_unused_short_beats_reused_long(self):
         used_long = _clip("2-51", 100.0, 160.0)
         fresh_short = _clip("4-109", 10.0, 20.0)
-        (clip, _, looped), _, _ = _pick_candidate(
-            [(used_long, 0.9), (fresh_short, 0.8)], 30.0, _FakeScanner(), 0, 3,
+        (clip, _), _, _ = _pick_candidate(
+            [(used_long, 0.9), (fresh_short, 0.8)], _FakeScanner(), 0, 3,
             used_ids={"2-51"},
         )
-        assert clip.clip_id == "4-109" and looped is True
+        assert clip.clip_id == "4-109"
 
     def test_all_ads_falls_back_to_top(self, capsys):
         a, b = _clip("4-1"), _clip("4-2")
-        (clip, score, _), skipped, fallback = _pick_candidate(
-            [(a, 0.9), (b, 0.8)], 10.0, _FakeScanner(ad_ids={"4-1", "4-2"}), 0, 1
+        (clip, score), skipped, fallback = _pick_candidate(
+            [(a, 0.9), (b, 0.8)], _FakeScanner(ad_ids={"4-1", "4-2"}), 0, 1
         )
         assert clip.clip_id == "4-1" and score == 0.9
         assert fallback is True and len(skipped) == 2
         assert "保持生成进度" in capsys.readouterr().out
+
+
+class TestExtendChain:
+    """_extend_chain：一格时长不够时按得分接续下一镜，而不是循环同一段画面"""
+
+    def test_fills_with_next_candidates(self):
+        a, b, c = _clip("1-1", 0.0, 8.0), _clip("2-1", 0.0, 8.0), _clip("3-1", 0.0, 8.0)
+        shots, skipped = _extend_chain(
+            [(a, 0.9), (b, 0.8), (c, 0.7)], 12.0, _FakeScanner(), 0, 3
+        )
+
+        assert [s["clip"].clip_id for s in shots] == ["1-1", "2-1"]
+        assert sum(s["duration"] for s in shots) == pytest.approx(12.0)
+        assert skipped == []
+
+    def test_skips_ad_and_text_card(self):
+        ad, card, good = _clip("1-1", 0.0, 10.0), _clip("2-1", 0.0, 10.0), _clip("3-1", 0.0, 10.0)
+        shots, skipped = _extend_chain(
+            [(ad, 0.9), (card, 0.8), (good, 0.7)],
+            6.0,
+            _FakeScanner(ad_ids={"1-1"}, card_ids={"2-1"}),
+            0,
+            1,
+        )
+
+        assert [s["clip"].clip_id for s in shots] == ["3-1"]
+        assert {clip.clip_id for clip, _ in skipped} == {"1-1", "2-1"}
+
+    def test_prefers_unused_then_reuses_used(self):
+        used, fresh = _clip("1-1", 0.0, 6.0), _clip("2-1", 0.0, 6.0)
+        shots, _ = _extend_chain(
+            [(used, 0.9), (fresh, 0.8)], 9.0, _FakeScanner(), 0, 2, used_ids={"1-1"}
+        )
+
+        assert [s["clip"].clip_id for s in shots] == ["2-1", "1-1"]
+
+    def test_stops_when_candidates_run_out(self):
+        """候选全用完就停：差额留给调用方并进最后一镜，由 cut_clip 循环补足"""
+        only = _clip("1-1", 0.0, 3.0)
+        shots, _ = _extend_chain([(only, 0.9)], 10.0, _FakeScanner(), 0, 1)
+
+        assert [s["clip"].clip_id for s in shots] == ["1-1"]
+        assert sum(s["duration"] for s in shots) == pytest.approx(3.0)
+
+    def test_short_remainder_is_left_to_caller(self):
+        """剩不到一镜的余量不单独切镜（会闪帧），交回调用方并进最后一镜"""
+        a = _clip("1-1", 0.0, 10.0)
+        shots, _ = _extend_chain([(a, 0.9)], 1.0, _FakeScanner(), 0, 1)
+
+        assert shots == []
 
 
 class TestPrioritizeOptions:
@@ -358,7 +412,7 @@ class TestPrioritizeOptions:
         ]
 
         reordered = _prioritize_options(options, [7], 0, 2)
-        (clip, score, _), _, _ = _pick_candidate(reordered, 10.0, _FakeScanner(), 0, 2)
+        (clip, score), _, _ = _pick_candidate(reordered, _FakeScanner(), 0, 2)
 
         assert clip.clip_id == "7-1" and score == 0.50
 
@@ -470,6 +524,6 @@ class TestPreferUnusedFilms:
         ]
 
         reordered = _prefer_unused_films(options, {7})
-        (clip, score, _), _, _ = _pick_candidate(reordered, 10.0, _FakeScanner(), 0, 2)
+        (clip, score), _, _ = _pick_candidate(reordered, _FakeScanner(), 0, 2)
 
         assert clip.clip_id == "9-3" and score == 0.40

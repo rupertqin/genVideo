@@ -41,6 +41,7 @@ def render_slideshow_ffmpeg(
     bitrate: Optional[str] = None,
     layout_name: str = "fullscreen",
     layout_options: Optional[dict] = None,
+    segment_transitions: Optional[Sequence[float]] = None,
 ) -> None:
     """
     用纯 ffmpeg 滤镜链渲染轮播视频（图片段或视频段）。
@@ -52,7 +53,9 @@ def render_slideshow_ffmpeg(
         output_path: 输出文件路径
         stage_size: (width, height)
         fps: 帧率
-        transition_duration: 转场时长（秒）
+        transition_duration: 默认转场时长（秒），segment_transitions 未给时所有接缝都用它
+        segment_transitions: 逐接缝的转场时长（长度 = 段数 - 1，0 = 硬切）；
+            切片段接续换镜时用它把「格内硬切、格间转场」分开
         subtitle_path: 字幕文件（.srt/.ass），None 表示不叠加
         subtitle_options: 字幕样式（font_size/bottom_ratio/text_color/stroke_width）
         encoder / preset / bitrate: 编码参数
@@ -78,7 +81,6 @@ def render_slideshow_ffmpeg(
     if static is None:
         raise ValueError(f"ffmpeg 后端暂不支持 layout '{layout_name}'，请改用 backend=frame")
 
-    effective_trans = _clamp_transition(transition_duration, durations)
     bg_path, mask_path, tmpdir = _dump_static(static)
     # 字幕：整轨写成 ASS，交给 libass 一次烧录（底色为直角方框）
     ass_path, fontsdir, sub_tmpdir = _prepare_ass(
@@ -92,7 +94,7 @@ def render_slideshow_ffmpeg(
             output_path=output_path,
             size=widths,
             fps=fps,
-            transition=effective_trans,
+            transition=transition_duration,
             ass_path=ass_path,
             fontsdir=fontsdir,
             encoder=encoder,
@@ -102,6 +104,7 @@ def render_slideshow_ffmpeg(
             mask_path=mask_path,
             hero_rect=static["hero_rect"],
             fit=(layout_options or {}).get("fit") or "cover",
+            transitions=segment_transitions,
         )
         ensure_parent_dir(output_path)
         print("ffmpeg 命令:", " ".join(command))
@@ -125,6 +128,29 @@ def _clamp_transition(transition: float, durations: Sequence[float]) -> float:
     if transition <= 0 or len(durations) < 2:
         return 0.0
     return max(0.0, min(float(transition), min(durations) - 0.01))
+
+
+def _join_transitions(
+    durations: Sequence[float],
+    transition: float,
+    override: Optional[Sequence[float]] = None,
+) -> List[float]:
+    """
+    逐接缝的转场时长（长度 = 段数 - 1，0 表示硬切）。
+
+    override 给定时按接缝取值（切片段接续换镜：格内 0、格间给配置值），
+    否则所有接缝统一用 transition；两者都按相邻段时长做 clamp。
+    """
+    joins = max(0, len(durations) - 1)
+    if joins == 0:
+        return []
+    if override is None or len(override) < joins:
+        return [_clamp_transition(transition, durations)] * joins
+    values = []
+    for k in range(joins):
+        limit = min(float(durations[k]), float(durations[k + 1])) - 0.01
+        values.append(max(0.0, min(float(override[k]), limit)))
+    return values
 
 
 def _ffmpeg_exe() -> str:
@@ -221,23 +247,25 @@ def _build_command(
     mask_path: Optional[str],
     hero_rect: Tuple[int, int, int, int],
     fit: str = "cover",
+    transitions: Optional[Sequence[float]] = None,
 ) -> List[str]:
     """组装完整 ffmpeg 命令（背景/段落输入 + filter_complex + 音频 + 编码）。"""
     n = len(durations)
     command = [_ffmpeg_exe(), "-hide_banner", "-y"]
     has_bg = bg_path is not None
     total = sum(durations)
+    joins = _join_transitions(durations, transition, transitions)
 
     # 背景段输入（hero 布局的静态背景，每段一个 loop 供 overlay 用）
     if has_bg:
         for i, dur in enumerate(durations):
-            input_dur = dur + (transition if i < n - 1 else 0.0)
+            input_dur = dur + (joins[i] if i < n - 1 else 0.0)
             command += ["-loop", "1", "-framerate", str(fps), "-t", f"{input_dur:.4f}", "-i", bg_path]
 
-    # 段落输入：图片用 loop 补足时长；视频段直接按需截取（切片段已含 transition 冗余）
+    # 段落输入：图片用 loop 补足时长；视频段直接按需截取（切片段已含接缝转场冗余）
     for i, dur in enumerate(durations):
         item = media_items[i % len(media_items)]
-        input_dur = dur + (transition if i < n - 1 else 0.0)
+        input_dur = dur + (joins[i] if i < n - 1 else 0.0)
         if item.media_type == MediaType.IMAGE:
             command += ["-loop", "1", "-framerate", str(fps), "-t", f"{input_dur:.4f}", "-i", item.path]
         else:
@@ -258,7 +286,7 @@ def _build_command(
         durations, media_items, size, fps, transition, ass_path, fontsdir,
         img_base=img_base, mask_idx=mask_idx, has_bg=has_bg,
         has_mask=mask_path is not None, hero_rect=hero_rect,
-        fit=fit,
+        fit=fit, transitions=transitions,
     )]
     command += ["-map", "[vout]"]
     command += ["-map", f"{audio_idx}:a:0"]
@@ -290,16 +318,18 @@ def _build_filter_complex(
     has_mask: bool,
     hero_rect: Tuple[int, int, int, int],
     fit: str = "cover",
+    transitions: Optional[Sequence[float]] = None,
 ) -> str:
     """
     生成 filter_complex 字符串。
 
     图片段：cover → (alphamerge 渐隐 mask) → (overlay 静态背景)；
     视频段：fps/尺寸/时间基归一（切片段已是目标规格，scale 仅作兜底）；
-    最后串段（concat 或 xfade）→ ASS 字幕 → [vout]。
+    最后串段（concat / xfade，逐接缝可混用）→ ASS 字幕 → [vout]。
     """
     n = len(durations)
     hx, hy, hw, hh = hero_rect
+    joins = _join_transitions(durations, transition, transitions)
 
     parts: List[str] = []
     for i in range(n):
@@ -329,25 +359,33 @@ def _build_filter_complex(
         else:
             parts.append(f"{source},format=yuv420p[seg{i}]")
 
-    # 串段：无转场用 concat；有转场用 xfade 链
-    if transition <= 0 or n == 1:
+    # 串段：逐接缝决定 concat（硬切）还是 xfade（转场）；全硬切时一次 concat 收尾
+    if n == 1:
         last_label = "[seg0]"
-        if n > 1:
-            concat_inputs = "".join(f"[seg{i}]" for i in range(n))
-            parts.append(f"{concat_inputs}concat=n={n}:v=1:a=0[vout0]")
-            last_label = "[vout0]"
+    elif all(j <= 0 for j in joins):
+        concat_inputs = "".join(f"[seg{i}]" for i in range(n))
+        parts.append(f"{concat_inputs}concat=n={n}:v=1:a=0[vout0]")
+        last_label = "[vout0]"
     else:
         cur = "[seg0]"
         offset = 0.0
         for k in range(1, n):
             offset += durations[k - 1]
-            out_label = f"[x{k}]" if k < n - 1 else "[vout0]"
-            parts.append(
-                f"{cur}[seg{k}]xfade=transition=fade:duration={transition:.4f}:"
-                f"offset={offset:.4f}{out_label}"
-            )
-            cur = out_label
-        last_label = "[vout0]"
+            if joins[k - 1] <= 0:
+                # concat 会把时间基改成 1/1000000，后面接 xfade 前必须恢复到 1/fps
+                label = f"[c{k}]"
+                parts.append(
+                    f"{cur}[seg{k}]concat=n=2:v=1:a=0,fps={fps},"
+                    f"settb=expr=1/{fps}{label}"
+                )
+            else:
+                label = f"[x{k}]"
+                parts.append(
+                    f"{cur}[seg{k}]xfade=transition=fade:duration={joins[k - 1]:.4f}:"
+                    f"offset={offset:.4f}{label}"
+                )
+            cur = label
+        last_label = cur
 
     # 字幕：整轨 ASS 交给 libass（滤镜链只多一个节点，与字幕条数无关）
     if ass_path:

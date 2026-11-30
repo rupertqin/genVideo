@@ -86,31 +86,35 @@ DEFAULT_MEDIA_DATABASE = DEFAULT_CONFIG["media"]["database"]
 LEGACY_MEDIA_DIRS = ("media", "images")
 LEGACY_AUDIO_DIRS = (".", "media")
 
+# 一格内接续换镜的最短时长（秒）：更短的切片单独成镜会像闪帧，留到最后并进上一镜
+MIN_SHOT_SECONDS = 1.5
+# 每镜从源片多截的余量（秒），避免帧取整后比排期短一帧
+CUT_EPS = 0.05
 
-def _pick_candidate(options, need, scanner, index, total, used_ids=()):
+
+def _pick_candidate(options, scanner, index, total, used_ids=()):
     """
-    按得分顺序挑一个「不是广告、不是文字卡、没用过且时长够用」的切片。
+    按得分顺序挑「第一镜」：跳过广告 / 文字卡 / 前面格子用过的片段。
 
-    优先级：没用过且够长 → 没用过但偏短（交给 cut_clip 循环填充）→ 只能复用一个
-    干净片段（库里可用片段不够时）→ 全部候选都是广告时退回最高分，保证视频照常生成。
+    不再要求单个片段盖住整格——盖不住由 _extend_chain 按得分接续下一镜，
+    所以这里优先内容相关度，只把过短的片段（< MIN_SHOT_SECONDS）留作兜底。
 
     参数:
         options (list[tuple[ClipInfo, float]]): 该格的候选（按得分降序）
-        need (float): 该格需要的时长（秒）
         scanner (AdScanner): 广告识别器
         index (int): 格序号（0 起，仅用于打印）
         total (int): 总格数
         used_ids (set[str]): 前面格子已经用掉的 clip_id（尽量避免重复画面）
 
     返回:
-        ((clip, score, looped), 跳过的 [(clip, AdVerdict)], 是否全部候选都是广告)
+        ((clip, score), 跳过的 [(clip, AdVerdict)], 是否全部候选都是广告)
     """
     used = set(used_ids)
-    fresh = None      # 没用过的干净候选（第一个，可能偏短）
-    reused = None     # 用过但干净的候选，仅在没有未用候选时兜底
+    reused = None      # 用过但干净的候选，仅在没有未用候选时兜底
+    too_short = None   # 过短（像闪帧）的干净候选，仅在没有够长候选时兜底
     skipped = []
     for clip, score in options:
-        verdict = scanner.check(clip, need=need)
+        verdict = scanner.check(clip)
         if verdict.frames == 0:
             print(f"  提示: clip {clip.clip_id} 抽帧失败，未做画面预检")
         if verdict.is_ad:
@@ -129,22 +133,16 @@ def _pick_candidate(options, need, scanner, index, total, used_ids=()):
             continue
         if clip.clip_id in used:
             if reused is None:
-                reused = (clip, score, clip.duration < need)
+                reused = (clip, score)
             continue
-        if fresh is None:
-            fresh = (clip, score, clip.duration < need)
-        if clip.duration >= need:
-            # 只有「先前那个候选确实偏短」才提示改选，避免同一 clip 自己跟自己比
-            if fresh is not None and fresh[0].duration < need:
-                shorter = fresh[0]
-                print(
-                    f"  格 {index + 1}/{total}: 候选 clip {shorter.clip_id} 仅 "
-                    f"{shorter.duration:.1f}s < 需 {need:.1f}s，改用 clip {clip.clip_id}"
-                )
-            return (clip, score, False), skipped, False
+        if clip.duration < MIN_SHOT_SECONDS:
+            if too_short is None:
+                too_short = (clip, score)
+            continue
+        return (clip, score), skipped, False
 
-    if fresh is not None:
-        return fresh, skipped, False
+    if too_short is not None:
+        return too_short, skipped, False
 
     if reused is not None:
         print(
@@ -157,7 +155,76 @@ def _pick_candidate(options, need, scanner, index, total, used_ids=()):
         f"  警告: 格 {index + 1}/{total} 全部候选都疑似广告，仍使用 clip {clip.clip_id}"
         f"（保持生成进度）"
     )
-    return (clip, score, clip.duration < need), skipped, True
+    return (clip, score), skipped, True
+
+
+def _extend_chain(options, remaining, scanner, index, total, used_ids=(), seen_ids=()):
+    """
+    主选镜头之后按得分顺序继续取候选，把这一格剩余时长填满（不再循环同一段画面）。
+
+    与 _pick_candidate 的分工：它决定「第一镜」，这里决定「后续镜头」。
+    规则：
+      - 广告 / 文字卡跳过；同一格里不重复同一个切片；
+      - 优先没用过的切片，用完了才允许跨格复用（避免整段视频反复同一画面）；
+      - 每镜取「片段自然时长」与「剩余时长」的较小值；剩余不足一镜时并进最后一镜，
+        由 cut_clip 循环补足，不切出闪帧。
+
+    参数:
+        options (list[tuple[ClipInfo, float]]): 该格候选（按得分降序，已按偏好重排）
+        remaining (float): 还要填的时长（秒）
+        scanner (AdScanner): 广告识别器
+        index (int): 格序号（0 起，仅用于打印）
+        total (int): 总格数
+        used_ids (set[str]): 前面格子已经用过的 clip_id
+        seen_ids (set[str]): 本格第一镜已经用掉的 clip_id
+
+    返回:
+        (shots, skipped)
+        shots: [{"clip", "score", "duration"}]，duration 之和不超过 remaining；
+            差额（候选用完或不足一镜）由调用方并进最后一镜，交给 cut_clip 循环补足
+        skipped: [(clip, AdVerdict)] 这次新跳过的候选
+    """
+    shots = []
+    skipped = []
+    remaining = float(remaining)
+    if remaining <= 0.05:
+        return shots, skipped
+
+    seen = set(seen_ids)
+    verdicts = {}   # 懒预检：只有真正可能用到的候选才跑画面检查（结果按切片缓存）
+    skipped_ids = set()
+
+    def _verdict(clip):
+        if clip.clip_id not in verdicts:
+            verdicts[clip.clip_id] = scanner.check(clip)
+        return verdicts[clip.clip_id]
+
+    for allow_used in (False, True):
+        for clip, score in options:
+            if remaining <= MIN_SHOT_SECONDS:
+                break
+            if clip.clip_id in seen:
+                continue
+            if not allow_used and clip.clip_id in used_ids:
+                continue
+            verdict = _verdict(clip)
+            if verdict.is_ad or verdict.is_card:
+                if clip.clip_id not in skipped_ids:
+                    skipped_ids.add(clip.clip_id)
+                    skipped.append((clip, verdict))
+                continue
+            duration = min(float(clip.duration), remaining)
+            if duration <= 0.05:
+                continue
+            if duration < MIN_SHOT_SECONDS and shots:
+                continue
+            shots.append({"clip": clip, "score": score, "duration": duration})
+            seen.add(clip.clip_id)
+            remaining -= duration
+        if remaining <= MIN_SHOT_SECONDS:
+            break
+
+    return shots, skipped
 
 
 def _prioritize_options(options, priority_videos, index, total):
@@ -277,6 +344,9 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
     """
     每个格子的字幕文字 → 匹配 semantic-video 切片 → 截取成背景视频。
 
+    一格时长超过所选切片时，按得分顺序接续下一个候选（广告 / 文字卡 / 用过的跳过），
+    不再循环同一段画面；接续的镜头之间是硬切，格与格之间才用 transition_duration 过渡。
+
     参数:
         encoder (str): 切片段编码器；``auto`` 表示探测硬件编码器
         preview_dir (str): 给定则额外产出预览（HTML + 快剪视频）
@@ -285,7 +355,10 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         priority_videos (Sequence[int]): 开头几格优先用的影片 id，按格序对应
 
     返回:
-        list[MediaItem]: 与格子一一对应的视频媒体
+        (media_items, shot_points, shot_transitions)
+        media_items: 与镜头一一对应的视频媒体
+        shot_points: 镜头边界时间点（秒，含首尾），供 ffmpeg 后端串联
+        shot_transitions: 每个接缝的转场时长（格内 0 = 硬切，格间为配置值）
     """
     if not cues:
         raise ValueError(
@@ -296,14 +369,18 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
     texts = segment_texts(change_points, cues)
     total = len(change_points) - 1
 
-    # 每格需要的时长（多留 transition 与 0.2s 冗余，避免边界抖动）
-    needs = [
-        (end - start) + (transition_duration if index < total - 1 else 0) + 0.2
+    # 格尾转场（最后一格没有）：这一格最后一镜要让出这段重叠时长
+    cell_transitions = [
+        float(transition_duration) if index < total - 1 else 0.0 for index in range(total)
+    ]
+    # 每格要铺满的时长（格时长 + 格尾转场），由「第一镜 + 接续镜头」共同覆盖
+    allocations = [
+        (end - start) + cell_transitions[index]
         for index, (start, end) in enumerate(zip(change_points, change_points[1:]))
     ]
 
     cache_path = os.path.join(clip_cache_dir, EMBEDDING_CACHE_NAME)
-    candidates = rank_clips(texts, clips, clip_model, cache_path=cache_path, needs=needs)
+    candidates = rank_clips(texts, clips, clip_model, cache_path=cache_path)
 
     # 横版成片优先挑横版切片、竖版成片优先挑竖版切片（只重排，不淘汰）
     candidates = _prefer_orientation(candidates, stage_size)
@@ -324,31 +401,53 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
 
     print("切片匹配:")
     scanner = AdScanner(cache_path=os.path.join(clip_cache_dir, AD_CACHE_NAME))
-    chosen = []
+    cells = []
     ad_skipped = 0
     card_skipped = 0
     fallbacks = 0
     skipped_records = []
+    seen_skip_ids = set()
     used_ids = set()
     used_videos = set()
     reused_count = 0
     same_film_count = 0
+    chained_cells = 0
+    shot_total = 0
     for index, options in enumerate(candidates):
-        need = needs[index]
         # 先按「影片没出现过」重排，再套用用户指定的优先影片（显式配置优先）
         options = _prefer_unused_films(options, used_videos)
         options = _prioritize_options(options, priority_videos, index, total)
-        (clip, score, looped), skipped, fallback = _pick_candidate(
-            options, need, scanner, index, total, used_ids=used_ids
+        (clip, score), skipped, fallback = _pick_candidate(
+            options, scanner, index, total, used_ids=used_ids
         )
-        if clip.clip_id in used_ids:
-            reused_count += 1
-        if clip.video_id in used_videos:
-            same_film_count += 1
-        used_ids.add(clip.clip_id)
-        used_videos.add(clip.video_id)
+        shots = [
+            {"clip": clip, "score": score, "duration": min(float(clip.duration), allocations[index])}
+        ]
+        remaining = allocations[index] - shots[0]["duration"]
+        if remaining > MIN_SHOT_SECONDS:
+            extra, more_skipped = _extend_chain(
+                options, remaining, scanner, index, total,
+                used_ids=used_ids, seen_ids={clip.clip_id},
+            )
+            shots.extend(extra)
+            skipped = list(skipped) + more_skipped
+        # 候选全部用完仍没填满：并进最后一镜，由 cut_clip 循环补足
+        shots[-1]["duration"] += max(0.0, allocations[index] - sum(s["duration"] for s in shots))
+
+        chained_cells += 1 if len(shots) > 1 else 0
+        shot_total += len(shots)
+        for shot in shots:
+            if shot["clip"].clip_id in used_ids:
+                reused_count += 1
+            if shot["clip"].video_id in used_videos:
+                same_film_count += 1
+            used_ids.add(shot["clip"].clip_id)
+            used_videos.add(shot["clip"].video_id)
         fallbacks += 1 if fallback else 0
         for skipped_clip, verdict in skipped:
+            if skipped_clip.clip_id in seen_skip_ids:
+                continue
+            seen_skip_ids.add(skipped_clip.clip_id)
             if verdict.is_ad:
                 ad_skipped += 1
             else:
@@ -364,7 +463,7 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
                     reason="疑似广告" if verdict.is_ad else "文字卡",
                 )
             )
-        chosen.append({"clip": clip, "score": score, "need": need, "looped": looped})
+        cells.append({"index": index, "shots": shots, "text": texts[index]})
 
     print(
         f"画面预检: 抽帧 {scanner.checked} 个片段（缓存命中 {scanner.cached} 个），"
@@ -373,25 +472,30 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         + (f"，{fallbacks} 个格子全部候选疑似广告（仍按最高分使用）" if fallbacks else "")
     )
     print(
-        f"片段去重: {total} 格用了 {len(used_ids)} 个不同片段"
-        + (f"，{reused_count} 格复用已用片段（候选都撞过了）" if reused_count else "，无重复")
+        f"片段去重: {total} 格 {shot_total} 镜用了 {len(used_ids)} 个不同片段"
+        + (f"，{reused_count} 镜复用已用片段（候选都撞过了）" if reused_count else "，无重复")
+        + (f"，{chained_cells} 格靠接续换镜填满" if chained_cells else "")
     )
     print(
         f"影片去重: 用了 {len(used_videos)} 部影片"
-        + (f"，{same_film_count} 格只能复用已用影片（候选都撞过了）" if same_film_count else "，无重复")
+        + (f"，{same_film_count} 镜只能复用已用影片（候选都撞过了）" if same_film_count else "，无重复")
     )
 
-    # 同一 clip 被多个格子选中时只从源视频转码一次（取最长需求作母版），
-    # 其余格子从母版派生——避免反复解码 4K 源，这是切片阶段的主要耗时
-    destinations: List[Optional[str]] = [None] * len(chosen)
-    for clip_id in dict.fromkeys(item["clip"].clip_id for item in chosen):
-        indexes = [i for i, item in enumerate(chosen) if item["clip"].clip_id == clip_id]
-        clip = chosen[indexes[0]]["clip"]
-        master_need = max(chosen[i]["need"] for i in indexes)
+    # 同一 clip 被多个镜头选中时只从源视频转码一次（取最长需求作母版），
+    # 其余镜头从母版派生——避免反复解码 4K 源，这是切片阶段的主要耗时
+    shots_flat = [shot for cell in cells for shot in cell["shots"]]
+    for shot in shots_flat:
+        shot["need"] = round(shot["duration"] + CUT_EPS, 3)
+
+    destinations: List[Optional[str]] = [None] * len(shots_flat)
+    for clip_id in dict.fromkeys(shot["clip"].clip_id for shot in shots_flat):
+        indexes = [i for i, shot in enumerate(shots_flat) if shot["clip"].clip_id == clip_id]
+        clip = shots_flat[indexes[0]]["clip"]
+        master_need = max(shots_flat[i]["need"] for i in indexes)
         master = clip_cache_path(clip_cache_dir, clip, master_need, stage_size, fps, fit)
         cut_clip(clip, master, master_need, stage_size, fps, encoder=encoder, fit=fit)
         for i in indexes:
-            need = chosen[i]["need"]
+            need = shots_flat[i]["need"]
             if abs(need - master_need) < 1e-6:
                 destinations[i] = master
             else:
@@ -399,37 +503,70 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
                 cut_clip_from_master(master, dst, need, fps)
                 destinations[i] = dst
 
+    # 镜头时间轴：格内硬切（0），格尾用配置的转场时长；最后一镜让出这段重叠
+    shot_points = [change_points[0]]
+    shot_transitions = []
+    for cell in cells:
+        shots = cell["shots"]
+        tail = cell_transitions[cell["index"]]
+        for position, shot in enumerate(shots):
+            last_in_cell = position == len(shots) - 1
+            duration = max(0.05, shot["duration"] - tail) if last_in_cell else shot["duration"]
+            shot_points.append(shot_points[-1] + duration)
+            shot_transitions.append(tail if last_in_cell else 0.0)
+    shot_transitions.pop()  # 最后一个接缝之后没有下一镜
+
     media_items = []
-    for index, item in enumerate(chosen):
-        start, end = change_points[index], change_points[index + 1]
-        _log_chosen_clip(index, total, start, end, item)
+    for shot_index, shot in enumerate(shots_flat):
         media_items.append(
             MediaItem(
-                path=destinations[index],
+                path=destinations[shot_index],
                 media_type=MediaType.VIDEO,
-                name=f"clip_{item['clip'].clip_id}",
+                name=f"clip_{shot['clip'].clip_id}",
             )
         )
+
+    cell_first_shot = {}
+    shot_index = 0
+    for cell in cells:
+        cell_first_shot[cell["index"]] = shot_index
+        shot_index += len(cell["shots"])
+
+    # 每格打印主选切片详情；本格接续了多个镜头时再列一条链
+    for cell in cells:
+        index = cell["index"]
+        shots = cell["shots"]
+        primary, tail_shot = shots[0], shots[-1]
+        looped = tail_shot["duration"] > float(tail_shot["clip"].duration) + 1e-6
+        _log_chosen_clip(
+            index, total, change_points[index], change_points[index + 1],
+            {"clip": primary["clip"], "score": primary["score"], "looped": looped},
+        )
+        if len(shots) > 1:
+            chain = " → ".join(f"{shot['clip'].clip_id} {shot['duration']:.1f}s" for shot in shots)
+            print(f"      接续 {len(shots)} 镜: {chain}")
 
     if preview_dir:
         preview_items = [
             PreviewItem(
-                index=index,
+                index=cell["index"],
                 total=total,
-                start=change_points[index],
-                end=change_points[index + 1],
-                clip_path=destinations[index],
-                clip_id=item["clip"].clip_id,
-                score=item["score"],
-                film=item["clip"].video_name or os.path.basename(item["clip"].video_path),
-                content=item["clip"].content or "",
-                source_duration=item["clip"].duration,
-                looped=item["looped"],
-                description=item["clip"].description,
-                text=texts[index],
-                tags=item["clip"].tags,
+                start=change_points[cell["index"]],
+                end=change_points[cell["index"] + 1],
+                clip_path=destinations[cell_first_shot[cell["index"]]],
+                clip_id=cell["shots"][0]["clip"].clip_id,
+                score=cell["shots"][0]["score"],
+                film=cell["shots"][0]["clip"].video_name
+                or os.path.basename(cell["shots"][0]["clip"].video_path),
+                content=cell["shots"][0]["clip"].content or "",
+                source_duration=cell["shots"][0]["clip"].duration,
+                looped=cell["shots"][-1]["duration"]
+                > float(cell["shots"][-1]["clip"].duration) + 1e-6,
+                description=cell["shots"][0]["clip"].description,
+                text=cell["text"],
+                tags=cell["shots"][0]["clip"].tags,
             )
-            for index, item in enumerate(chosen)
+            for cell in cells
         ]
         page_path, video_path = build_preview(
             preview_items,
@@ -442,7 +579,7 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         print(f"预览页面: {page_path}")
         if video_path:
             print(f"预览视频: {video_path}")
-    return media_items
+    return media_items, shot_points, shot_transitions
 
 
 def _filter_by_min_interval(points, min_interval):
@@ -576,7 +713,11 @@ def create_slideshow(media_items, audio_path, output_path,
     print(f"切换点数量: {len(switch_points)}")
     change_points = [0.0] + switch_points + [audio_duration]
 
-    # ---- 背景来源：semantic-video 切片（每格一个切片，覆盖 media_items）----
+    # ---- 背景来源：semantic-video 切片（每格由一个或多个镜头接续覆盖）----
+    # render_points / render_transitions 是喂给渲染层的时间轴：默认与格子一致，
+    # 切片段接续换镜后变成镜头级（格内硬切、格间转场）
+    render_points = change_points
+    render_transitions = None
     if media_type == "database":
         # 切片背景固定走 ffmpeg 滤镜链（逐帧合成在 1080p 下慢一个数量级）
         if backend != "ffmpeg":
@@ -591,7 +732,7 @@ def create_slideshow(media_items, audio_path, output_path,
             cue_path = script_srt_path or subtitle_path
             subtitle_cues = load_subtitles(cue_path) if cue_path else []
         _t_clip = time.time()
-        media_items = _build_clip_media_items(
+        media_items, render_points, render_transitions = _build_clip_media_items(
             change_points,
             subtitle_cues,
             clip_db,
@@ -612,17 +753,18 @@ def create_slideshow(media_items, audio_path, output_path,
             return
 
     n_media = len(media_items)
-    controller = SlideshowController(media_items, change_points)
-    print("轮播切换顺序:")
-    for i in range(len(change_points) - 1):
-        media_item = media_items[i % n_media]
-        start = change_points[i]
-        end = change_points[i + 1]
-        print(f"媒体: {media_item.name} ({media_item.media_type.value}) | 时间区间: {start:.2f} - {end:.2f}")
+    controller = SlideshowController(media_items, render_points)
+    if media_type != "database":
+        print("轮播切换顺序:")
+        for i in range(len(render_points) - 1):
+            media_item = media_items[i % n_media]
+            start = render_points[i]
+            end = render_points[i + 1]
+            print(f"媒体: {media_item.name} ({media_item.media_type.value}) | 时间区间: {start:.2f} - {end:.2f}")
     if n_media == 0:
         raise FileNotFoundError("未提供任何媒体文件，无法生成轮播视频。请在 `media` 目录添加图片或视频。")
-    if n_media < len(change_points) - 1:
-        print(f"媒体数量 ({n_media}) 少于切换点数量 ({len(change_points)-1})，将循环使用媒体以覆盖所有切换点。")
+    if n_media < len(render_points) - 1:
+        print(f"媒体数量 ({n_media}) 少于切换点数量 ({len(render_points)-1})，将循环使用媒体以覆盖所有切换点。")
 
     # ---- ffmpeg 滤镜链后端：缩放/字幕/转场全部下推到 ffmpeg ----
     if backend == "ffmpeg":
@@ -633,12 +775,13 @@ def create_slideshow(media_items, audio_path, output_path,
         _t_render = time.time()
         render_slideshow_ffmpeg(
             media_items=media_items,
-            change_points=change_points,
+            change_points=render_points,
             audio_path=audio_path,
             output_path=output_path,
             stage_size=stage_size,
             fps=fps,
             transition_duration=transition_duration,
+            segment_transitions=render_transitions,
             subtitle_path=subtitle_path,
             subtitle_options=subtitle_options,
             encoder=encoder,
