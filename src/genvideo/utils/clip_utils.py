@@ -1,8 +1,9 @@
 """
 semantic-video 切片背景
 
-把 semantic-video 的 SQLite 当只读数据库使用：
-    - load_clips: 查询切片（源视频路径 / 起止时间 / 语义描述 / 内容类型 / 标签）
+把 semantic-video 的 SQLite 当只读数据库使用（assets / units 两表）：
+    - load_clips: 查询视频切片（源视频路径 / 起止时间 / 语义描述 / 内容类型 / 标签）
+    - load_audio_units: 查询音效素材（BGM / 音效，含响度、时长）
     - segment_texts: 按切换点切出的「格子」收集落在该格内的字幕文字
     - match_clips: 格子文字与切片描述做向量相似度打分，取 top-1
     - cut_clip: 按切片起止时间从源视频截取并转码成背景片段（带缓存）
@@ -15,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import re
 import sqlite3
 import subprocess
 from dataclasses import dataclass
@@ -27,7 +29,7 @@ from genvideo.utils.fit_utils import fit_filter
 from genvideo.utils.subtitle_utils import SubtitleCue
 
 # 需要的最小表集合（其余表用于补标签，缺失不影响主流程）
-REQUIRED_TABLES = ("videos", "scenes")
+REQUIRED_TABLES = ("assets", "units")
 
 EMBEDDING_CACHE_NAME = "embeddings.npz"
 
@@ -37,6 +39,21 @@ CLIP_CACHE_VERSION = "v4"
 # 「只有标签没有描述」的占位描述：这类切片没有可用语义，向量只是「无」的含义，
 # 却会跟任意格子凑出中等相似度（片尾字幕这类反倒容易命中），必须当描述为空处理
 PLACEHOLDER_DESCRIPTIONS = {"无", "none", "n/a", "null"}
+
+# 结构化描述（场景/人物/动作/叙事）的字段名，用于识别「四个字段全为无」的空壳单元
+STRUCTURED_LABELS = ("场景", "人物", "动作", "叙事")
+
+
+def _is_placeholder_description(description: str) -> bool:
+    """描述为空 / 「无」/ 结构化字段全为「无」的单元，等同于没有语义"""
+    text = (description or "").strip()
+    if not text or text.lower() in PLACEHOLDER_DESCRIPTIONS:
+        return True
+    stripped = text
+    for label in STRUCTURED_LABELS:
+        stripped = stripped.replace(f"{label}：", "")
+    stripped = re.sub(r"[\s,，、。；;：:]+", "", stripped)
+    return not stripped.replace("无", "")
 
 
 @dataclass
@@ -57,6 +74,40 @@ class ClipInfo:
     video_height: int = 0
 
 
+def _open_db(db_path: Optional[str]):
+    """
+    只读打开 semantic-video 的 SQLite 并校验最小表集合。
+
+    返回:
+        (connection, tables)
+
+    异常:
+        ValueError: 未配置数据库路径
+        FileNotFoundError: 数据库文件不存在
+        RuntimeError: 表结构不符
+    """
+    if not db_path:
+        raise ValueError(
+            "未配置切片库路径（config.yaml 的 media.database.db），"
+            "或把 media.type 改回 dir。"
+        )
+    if not os.path.exists(db_path):
+        raise FileNotFoundError(f"切片库不存在: {db_path}")
+
+    connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    tables = {
+        row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    missing = [table for table in REQUIRED_TABLES if table not in tables]
+    if missing:
+        connection.close()
+        raise RuntimeError(
+            f"切片库表结构不符，缺少: {', '.join(missing)}（请让 semantic-video 侧修数据）"
+        )
+    return connection, tables
+
+
 def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
     """
     只读查询 semantic-video 的切片库。
@@ -72,42 +123,29 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
         FileNotFoundError: 数据库文件不存在
         RuntimeError: 表结构不符 / 没有可用切片
     """
-    if not db_path:
-        raise ValueError(
-            "未配置切片库路径（config.yaml 的 media.database.db），"
-            "或把 media.type 改回 dir。"
-        )
-    if not os.path.exists(db_path):
-        raise FileNotFoundError(f"切片库不存在: {db_path}")
-
-    connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    connection.row_factory = sqlite3.Row
+    connection, tables = _open_db(db_path)
     try:
-        tables = {
-            row[0]
-            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        missing = [table for table in REQUIRED_TABLES if table not in tables]
-        if missing:
-            raise RuntimeError(
-                f"切片库表结构不符，缺少: {', '.join(missing)}（请让 semantic-video 侧修数据）"
-            )
-
         rows = connection.execute(
             """
-            SELECT s.id AS scene_id, s.video_id, s.idx,
-                   v.path, v.name, v.width, v.height,
-                   s.start, s.end, s.description, s.content
-            FROM scenes s
-            JOIN videos v ON v.id = s.video_id
-            ORDER BY s.video_id, s.idx
+            SELECT u.id AS unit_id, u.asset_id, u.idx,
+                   a.path, a.name, a.width, a.height,
+                   u.start_time, u.end_time, u.description, u.content
+            FROM units u
+            JOIN assets a ON a.id = u.asset_id
+            WHERE a.kind = 'video'
+            ORDER BY u.asset_id, u.idx
             """
         ).fetchall()
 
         tag_map = {}
-        if "scene_tags" in tables and "tags" in tables:
+        if "unit_tags" in tables and "tags" in tables:
             for row in connection.execute(
-                "SELECT st.scene_id, t.name FROM scene_tags st JOIN tags t ON t.id = st.tag_id"
+                """
+                SELECT ut.unit_id, t.name
+                FROM unit_tags ut
+                JOIN tags t ON t.id = ut.tag_id
+                WHERE COALESCE(ut.status, '') <> 'rejected'
+                """
             ):
                 tag_map.setdefault(row[0], []).append(row[1])
     finally:
@@ -118,11 +156,11 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
     exists_cache = {}
     for row in rows:
         description = (row["description"] or "").strip()
-        if not description or description.lower() in PLACEHOLDER_DESCRIPTIONS:
+        if _is_placeholder_description(description):
             skipped["empty_description"] += 1
             continue
 
-        start, end = float(row["start"]), float(row["end"])
+        start, end = float(row["start_time"]), float(row["end_time"])
         if end <= start:
             skipped["bad_time"] += 1
             continue
@@ -136,16 +174,16 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
 
         clips.append(
             ClipInfo(
-                clip_id=f"{row['video_id']}-{row['idx']}",
+                clip_id=f"{row['asset_id']}-{row['idx']}",
                 video_path=video_path,
                 start=start,
                 end=end,
                 duration=end - start,
                 description=description,
                 content=row["content"],
-                tags=tuple(tag_map.get(row["scene_id"], ())),
+                tags=tuple(tag_map.get(row["unit_id"], ())),
                 video_name=row["name"] or os.path.basename(video_path),
-                video_id=int(row["video_id"]),
+                video_id=int(row["asset_id"]),
                 video_width=int(row["width"] or 0),
                 video_height=int(row["height"] or 0),
             )
@@ -162,6 +200,138 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
             "切片库没有可用切片（源文件缺失或描述为空），请让 semantic-video 侧修数据后重试。"
         )
     return clips
+
+
+# 音频素材分类：库里还没有 CLAP 语义标签时，按标签 → 所在目录 → 文件名兜底判断用途
+BGM_HINTS = ("bgm", "music", "theme", "loop", "soundtrack", "ambience")
+SFX_HINTS = ("effect", "sfx", "fx", "impact", "whoosh", "woosh")
+SFX_TAG_NAMES = ("音效", "环境音")
+
+
+@dataclass
+class AudioUnit:
+    """semantic-video 的一条音频素材（整曲或切段）"""
+
+    audio_id: str
+    path: str
+    name: str
+    duration: float
+    role: str                  # bgm | sfx
+    start: float = 0.0
+    end: float = 0.0
+    loudness_db: Optional[float] = None
+    bpm: Optional[float] = None
+    description: str = ""
+    tags: Tuple[str, ...] = ()
+
+
+def _audio_role(path: str, name: str, tags: Sequence[str]) -> str:
+    """
+    判断音频用途：语义标签 > 所在目录 > 文件名。
+
+    目录优先级高于文件名，是因为素材库的目录是人工整理的（Audio/bgm、Audio/effect），
+    而文件名常带 noise（如 effect 目录里的 "...music-notification" 其实是音效）。
+    只看直接目录，避免上级目录（临时目录、项目名）里的词干扰判断。
+    """
+    if "背景音乐" in tags:
+        return "bgm"
+    if any(tag in SFX_TAG_NAMES for tag in tags):
+        return "sfx"
+
+    folder = os.path.basename(os.path.dirname(path)).lower()
+    if any(hint in folder for hint in SFX_HINTS):
+        return "sfx"
+    if any(hint in folder for hint in BGM_HINTS):
+        return "bgm"
+
+    lowered = name.lower()
+    if any(hint in lowered for hint in SFX_HINTS):
+        return "sfx"
+    if any(hint in lowered for hint in BGM_HINTS):
+        return "bgm"
+    return "sfx"  # 认不出来的一律当音效，避免误铺成背景音乐
+
+
+def load_audio_units(db_path: Optional[str]) -> List[AudioUnit]:
+    """
+    只读查询库里的音频素材（assets.kind='audio'），供 BGM / 转场音效使用。
+
+    参数:
+        db_path (str): SQLite 路径
+
+    返回:
+        list[AudioUnit]: 源文件存在、时长有效的音频素材（按 asset_id / idx 排序）
+    """
+    connection, tables = _open_db(db_path)
+    try:
+        rows = connection.execute(
+            """
+            SELECT u.id AS unit_id, u.asset_id, u.idx,
+                   a.path, a.name,
+                   u.start_time, u.end_time, u.duration,
+                   u.loudness_db, u.bpm, u.description
+            FROM units u
+            JOIN assets a ON a.id = u.asset_id
+            WHERE a.kind = 'audio'
+            ORDER BY u.asset_id, u.idx
+            """
+        ).fetchall()
+
+        tag_map = {}
+        if "unit_tags" in tables and "tags" in tables:
+            for row in connection.execute(
+                """
+                SELECT ut.unit_id, t.name
+                FROM unit_tags ut
+                JOIN tags t ON t.id = ut.tag_id
+                WHERE COALESCE(ut.status, '') <> 'rejected'
+                """
+            ):
+                tag_map.setdefault(row[0], []).append(row[1])
+    finally:
+        connection.close()
+
+    units: List[AudioUnit] = []
+    skipped = 0
+    for row in rows:
+        path = row["path"] or ""
+        if not path or not os.path.exists(path):
+            skipped += 1
+            continue
+        start = float(row["start_time"] or 0.0)
+        end = float(row["end_time"] or 0.0)
+        duration = float(row["duration"] or 0.0) or (end - start)
+        if duration <= 0:
+            skipped += 1
+            continue
+        tags = tuple(tag_map.get(row["unit_id"], ()))
+        name = row["name"] or os.path.basename(path)
+        units.append(
+            AudioUnit(
+                audio_id=f"{row['asset_id']}-{row['idx']}",
+                path=path,
+                name=name,
+                duration=duration,
+                role=_audio_role(path, name, tags),
+                start=start,
+                end=end,
+                loudness_db=(
+                    float(row["loudness_db"]) if row["loudness_db"] is not None else None
+                ),
+                bpm=float(row["bpm"]) if row["bpm"] is not None else None,
+                description=(row["description"] or "").strip(),
+                tags=tags,
+            )
+        )
+
+    print(
+        f"音频素材: 可用 {len(units)} 条"
+        f"（BGM {sum(1 for unit in units if unit.role == 'bgm')} / "
+        f"音效 {sum(1 for unit in units if unit.role == 'sfx')}"
+        + (f"，跳过源文件缺失或时长无效 {skipped}" if skipped else "")
+        + ")"
+    )
+    return units
 
 
 def segment_texts(change_points: Sequence[float], cues: Sequence[SubtitleCue]) -> List[str]:

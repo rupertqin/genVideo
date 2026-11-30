@@ -28,12 +28,14 @@ from genvideo.utils.preview_utils import (
     PreviewSkipped,
     build_preview,
 )
+from genvideo.utils.audio_mix import build_audio_plan
 from genvideo.utils.clip_utils import (
     EMBEDDING_CACHE_NAME,
     ClipInfo,
     clip_cache_path,
     cut_clip,
     cut_clip_from_master,
+    load_audio_units,
     load_clips,
     rank_clips,
     segment_texts,
@@ -718,6 +720,7 @@ def create_slideshow(media_items, audio_path, output_path,
     # 切片段接续换镜后变成镜头级（格内硬切、格间转场）
     render_points = change_points
     render_transitions = None
+    audio_plan = None
     if media_type == "database":
         # 切片背景固定走 ffmpeg 滤镜链（逐帧合成在 1080p 下慢一个数量级）
         if backend != "ffmpeg":
@@ -748,6 +751,25 @@ def create_slideshow(media_items, audio_path, output_path,
             priority_videos=clip_priority_videos,
         )
         print(f"[计时] 切片截取: {time.time() - _t_clip:.1f}s")
+
+        # 音频层：BGM 铺满全片 + 转场音效结束在每个切换点上（不改动旁白时间轴）
+        audio_units = load_audio_units(clip_db)
+        audio_plan = build_audio_plan(
+            audio_units, change_points[-1] if change_points else 0.0, change_points[1:-1]
+        )
+        if audio_plan.bgm is not None:
+            print(
+                f"音频层: BGM {audio_plan.bgm.label}"
+                f"（增益 {audio_plan.bgm.gain_db:+.1f}dB，循环铺满，旁白触发闪避，音效区间挖断口）"
+            )
+        else:
+            print("音频层: 库里没有背景音乐，只有旁白")
+        if audio_plan.sfx:
+            print(
+                f"音频层: 转场音效 {len(audio_plan.sfx)} 处"
+                f"（{audio_plan.sfx[0].label}，结束在每个切换点上）"
+            )
+
         if preview_dir:
             print("预览模式: 只输出选片预览，不渲染成片")
             return
@@ -782,6 +804,7 @@ def create_slideshow(media_items, audio_path, output_path,
             fps=fps,
             transition_duration=transition_duration,
             segment_transitions=render_transitions,
+            audio_plan=audio_plan,
             subtitle_path=subtitle_path,
             subtitle_options=subtitle_options,
             encoder=encoder,

@@ -8,6 +8,7 @@ import pytest
 from genvideo.render import encoder as encoder_mod
 from genvideo.render import ffmpeg as ffmpeg_mod
 from genvideo.render import progress as progress_mod
+from genvideo.utils.audio_mix import AudioEvent, AudioPlan
 from genvideo.utils.media_utils import MediaType
 
 
@@ -274,3 +275,95 @@ class TestBuildCommand:
         )
         index = command.index("/tmp/m0.mp4")
         assert command[index - 3:index] == ["-t", "2.0000", "-i"]
+
+
+class TestAudioPlanCommand:
+    """音频层（BGM + 音效 + 闪避）在 ffmpeg 命令里的接线"""
+
+    def _command(self, plan, durations=(45.0, 45.0)):
+        return ffmpeg_mod._build_command(
+            self._media(2, MediaType.VIDEO), list(durations), "audio.m4a", "out.mp4",
+            [1920, 1080], 24, 1.0, None, None, "libx264", "veryfast", "5000k",
+            None, None, (0, 0, 1920, 1080), audio_plan=plan,
+        )
+
+    @staticmethod
+    def _media(count, media_type=MediaType.IMAGE):
+        return [
+            SimpleNamespace(path=f"/tmp/m{i}.mp4", media_type=media_type) for i in range(count)
+        ]
+
+    def test_without_plan_maps_narration_directly(self):
+        command = self._command(None)
+        assert "2:a:0" in command
+
+    def test_bgm_input_loops_and_is_ducked(self):
+        plan = AudioPlan(
+            bgm=AudioEvent(
+                path="/tmp/bgm.wav", at=0.0, duration=15.0,
+                gain_db=0.5, loop=True, fade_in=1.5, fade_out=2.0,
+            )
+        )
+
+        command = self._command(plan)
+        bgm_index = command.index("/tmp/bgm.wav")
+        # 输入只取素材段，循环交给 aloop（-stream_loop 会从文件头重放）
+        assert command[bgm_index - 3:bgm_index] == ["-t", "15.0000", "-i"]
+
+        filters = command[command.index("-filter_complex") + 1]
+        assert "[2:a]aresample=48000" in filters  # 旁白（两个视频段之后）
+        assert "[3:a]aresample=48000" in filters  # BGM（旁白之后）
+        assert "aloop=loop=-1:size=720000" in filters
+        assert "sidechaincompress" in filters
+        assert "afade=t=in:st=0:d=1.50" in filters
+        assert "afade=t=out:st=88.00:d=2.00" in filters
+        assert "[aout]" in command
+
+    def test_sfx_delayed_to_cut_point_and_ducked(self):
+        plan = AudioPlan(
+            bgm=AudioEvent(path="/tmp/bgm.wav", at=0.0, duration=90.0, gain_db=0.0),
+            sfx=[AudioEvent(path="/tmp/whoosh.wav", at=7.68, duration=2.32, gain_db=-3.0)],
+        )
+
+        command = self._command(plan)
+        filters = command[command.index("-filter_complex") + 1]
+        assert "atrim=0:2.3200" in filters
+        assert "adelay=7680:all=1" in filters
+        # BGM 按旁白闪避，再在音效区间用时间线门控挖断口
+        assert "[bgm][vok]sidechaincompress" in filters
+        assert "volume=volume=0.280:enable='between(t,7.580,10.200)'" in filters
+        assert "[bgmd][voo][fxm]amix" in filters
+        assert "alimiter=limit=0.95" in filters
+
+    def test_sfx_only_skips_ducking(self):
+        plan = AudioPlan(
+            sfx=[AudioEvent(path="/tmp/whoosh.wav", at=1.0, duration=2.32, gain_db=-3.0)]
+        )
+
+        command = self._command(plan)
+        filters = command[command.index("-filter_complex") + 1]
+        assert "sidechaincompress" not in filters
+        assert "amix=inputs=2" in filters
+        assert "[aout]" in command
+
+    def test_sfx_segment_uses_source_start(self):
+        """库里把音频切成段时，按 start_time 从源文件偏移取，而不是从头播"""
+        plan = AudioPlan(
+            sfx=[AudioEvent(path="/tmp/whoosh.wav", at=1.0, duration=2.0, source_start=5.0)]
+        )
+
+        command = self._command(plan)
+        index = command.index("/tmp/whoosh.wav")
+        assert command[index - 5:index] == ["-ss", "5.0000", "-t", "2.0000", "-i"]
+
+    def test_bgm_without_sfx_has_no_gap_stage(self):
+        """没有音效时不加第二级断口（否则 BGM 全程被压）"""
+        plan = AudioPlan(
+            bgm=AudioEvent(path="/tmp/bgm.wav", at=0.0, duration=15.0, loop=True)
+        )
+
+        command = self._command(plan)
+        filters = command[command.index("-filter_complex") + 1]
+        assert "sidechaincompress" in filters
+        assert "[bgmd][voo]amix" in filters
+        assert "enable='between" not in filters

@@ -3,6 +3,7 @@ clip_utils.py 模块的单元测试（semantic-video 切片背景）
 
 用临时 SQLite 造表造数、注入假编码器、mock subprocess，不依赖真实库与模型。
 """
+import os
 import sqlite3
 
 import numpy as np
@@ -14,6 +15,7 @@ from genvideo.utils.clip_utils import (
     clip_cache_path,
     cut_clip,
     cut_clip_from_master,
+    load_audio_units,
     load_clips,
     match_clips,
     rank_clips,
@@ -22,19 +24,20 @@ from genvideo.utils.clip_utils import (
 from genvideo.utils.subtitle_utils import SubtitleCue
 
 SCHEMA = """
-CREATE TABLE videos (
+CREATE TABLE assets (
     id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'video', mime TEXT, duration REAL DEFAULT 0,
     width INTEGER DEFAULT 0, height INTEGER DEFAULT 0, fps REAL DEFAULT 0,
-    duration REAL DEFAULT 0, total_frames INTEGER DEFAULT 0, has_audio INTEGER DEFAULT 0,
-    created_at TEXT, analyzed_at TEXT
+    has_audio INTEGER DEFAULT 0
 );
-CREATE TABLE scenes (
-    id INTEGER PRIMARY KEY, video_id INTEGER NOT NULL, idx INTEGER NOT NULL,
-    start REAL NOT NULL, end REAL NOT NULL, duration REAL NOT NULL,
-    content TEXT, description TEXT, clip_path TEXT, UNIQUE(video_id, idx)
+CREATE TABLE units (
+    id INTEGER PRIMARY KEY, asset_id INTEGER NOT NULL, idx INTEGER NOT NULL,
+    start_time REAL, end_time REAL, duration REAL,
+    content TEXT, description TEXT, ocr_text TEXT,
+    loudness_db REAL, bpm REAL, UNIQUE(asset_id, idx)
 );
 CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, category TEXT);
-CREATE TABLE scene_tags (scene_id INTEGER, tag_id INTEGER);
+CREATE TABLE unit_tags (unit_id INTEGER, tag_id INTEGER, source TEXT, status TEXT);
 """
 
 
@@ -46,11 +49,12 @@ def _make_db(tmp_path, rows, tags=()):
     conn = sqlite3.connect(db_path)
     conn.executescript(SCHEMA)
     conn.execute(
-        "INSERT INTO videos(id, path, name) VALUES (1, ?, 'src.mp4')", (str(video_file),)
+        "INSERT INTO assets(id, path, name, kind) VALUES (1, ?, 'src.mp4', 'video')",
+        (str(video_file),),
     )
     for index, start, end, description, content in rows:
         conn.execute(
-            "INSERT INTO scenes(video_id, idx, start, end, duration, description, content)"
+            "INSERT INTO units(asset_id, idx, start_time, end_time, duration, description, content)"
             " VALUES (1, ?, ?, ?, ?, ?, ?)",
             (index, start, end, end - start, description, content),
         )
@@ -58,7 +62,8 @@ def _make_db(tmp_path, rows, tags=()):
         conn.execute("INSERT INTO tags(id, name, category) VALUES (?, ?, ?)",
                      (tag_index, name, category))
         conn.execute(
-            "INSERT INTO scene_tags(scene_id, tag_id) VALUES (?, ?)", (1, tag_index)
+            "INSERT INTO unit_tags(unit_id, tag_id, source, status) VALUES (1, ?, 'cv', 'detected')",
+            (tag_index,),
         )
     conn.commit()
     conn.close()
@@ -100,10 +105,11 @@ class TestLoadClips:
         # 再挂一个源文件已丢失的视频（semantic-video 常见：临时文件被清理）
         conn = sqlite3.connect(db_path)
         conn.execute(
-            "INSERT INTO videos(id, path, name) VALUES (2, '/nonexistent/ghost.mp4', 'ghost.mp4')"
+            "INSERT INTO assets(id, path, name, kind) VALUES (2, '/nonexistent/ghost.mp4',"
+            " 'ghost.mp4', 'video')"
         )
         conn.execute(
-            "INSERT INTO scenes(video_id, idx, start, end, duration, description)"
+            "INSERT INTO units(asset_id, idx, start_time, end_time, duration, description)"
             " VALUES (2, 0, 0, 5, 5, '源文件已不在')"
         )
         conn.commit()
@@ -145,6 +151,75 @@ class TestLoadClips:
 
         with pytest.raises(RuntimeError):
             load_clips(str(db_path))
+
+
+class TestLoadAudioUnits:
+    """load_audio_units：音频素材读取 + BGM/音效分类"""
+
+    def _make_db(self, tmp_path, entries):
+        """entries: (相对路径, 时长, 平均响度, 标签名列表)"""
+        db_path = tmp_path / "audio.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(SCHEMA)
+        for index, (rel_path, duration, loudness, tags) in enumerate(entries, start=1):
+            path = tmp_path / rel_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"")
+            conn.execute(
+                "INSERT INTO assets(id, path, name, kind, duration)"
+                " VALUES (?, ?, ?, 'audio', ?)",
+                (index, str(path), path.name, duration),
+            )
+            cursor = conn.execute(
+                "INSERT INTO units(asset_id, idx, start_time, end_time, duration, loudness_db)"
+                " VALUES (?, 0, 0, ?, ?, ?)",
+                (index, duration, duration, loudness),
+            )
+            for tag_name in tags:
+                conn.execute(
+                    "INSERT OR IGNORE INTO tags(name, category) VALUES (?, '音频')", (tag_name,)
+                )
+                tag_id = conn.execute("SELECT id FROM tags WHERE name = ?", (tag_name,)).fetchone()[0]
+                conn.execute(
+                    "INSERT INTO unit_tags(unit_id, tag_id, source, status) VALUES (?, ?, 'clap', 'detected')",
+                    (cursor.lastrowid, tag_id),
+                )
+        conn.commit()
+        conn.close()
+        return str(db_path)
+
+    def test_classifies_bgm_and_sfx_by_path(self, tmp_path, capsys):
+        """路径里有 bgm/loop 判定为背景音乐，其余按音效处理"""
+        db_path = self._make_db(
+            tmp_path,
+            [
+                ("Audio/bgm/mixkit-light-rain-loop.wav", 15.0, -30.5, ()),
+                ("Audio/effect/mixkit-whoosh-2.wav", 2.3, -12.0, ()),
+            ],
+        )
+
+        units = load_audio_units(db_path)
+
+        assert [unit.role for unit in units] == ["bgm", "sfx"]
+        assert units[0].duration == pytest.approx(15.0)
+        assert units[0].loudness_db == pytest.approx(-30.5)
+        assert units[0].audio_id == "1-0"
+        assert "音频素材: 可用 2 条" in capsys.readouterr().out
+
+    def test_semantic_tag_wins_over_path(self, tmp_path):
+        """CLAP 标签落地后，标签优先于路径关键字"""
+        db_path = self._make_db(tmp_path, [("Audio/clip-1.wav", 5.0, -20.0, ("背景音乐",))])
+
+        units = load_audio_units(db_path)
+
+        assert units[0].role == "bgm"
+
+    def test_skips_missing_file(self, tmp_path):
+        """源文件被清理的音频素材跳过，不阻塞生成"""
+        db_path = self._make_db(tmp_path, [("Audio/effect/a.wav", 3.0, -18.0, ())])
+        os.remove(tmp_path / "Audio/effect/a.wav")
+
+        assert load_audio_units(db_path) == []
 
 
 class TestSegmentTexts:

@@ -471,7 +471,7 @@ media:
     db: /path/to/semantic_video.db # semantic-video 的 SQLite（只读）
     model: BAAI/bge-base-zh-v1.5   # 向量模型名或本地路径
     cache_dir: output/.clips       # 截取片段与向量缓存
-    priority_videos: []            # 开头几格优先用的影片（videos.id，按格序对应）：[7, 8] = 格 1 用影片 7、格 2 用影片 8
+    priority_videos: []            # 开头几格优先用的影片（assets.id，按格序对应）：[7, 8] = 格 1 用影片 7、格 2 用影片 8
 
 subtitle:
   enabled: true          # 是否叠加字幕
@@ -539,16 +539,22 @@ python -m genvideo
 
 要点：
 
-- **直接查库**：`src` 以只读方式连接 semantic-video 的 SQLite（`media.database.db`），不导出清单；
-  库里没有可用切片（源文件缺失、描述为空、时间无效）时会打印汇总并跳过，需要对方修数据。
+- **直接查库**：`src` 以只读方式连接 semantic-video 的 SQLite（`media.database.db`），不导出清单。
+  读的是 `assets` + `units` 两表：`assets.kind='video'` 的单元当切片，`assets.kind='audio'` 的单元当音频素材；
+  库里没有可用数据（源文件缺失、描述为空/四个字段全为「无」、时间无效）时会打印汇总并跳过，需要对方修数据。
+- **音频层**：库里有 `kind='audio'` 素材时自动铺一层——BGM 取最长的那条当主调，循环铺满全片、首尾淡入淡出，
+  按 `units.loudness_db` 归一后与旁白混音；音效取「whoosh / swish / transition」类里最短的一条，
+  **结束在每个切换点上**（提前 `duration` 起播）。旁白 + 音效混成 key 送 `sidechaincompress` 闪避 BGM，
+  音效出现时 BGM 会被再压一档。音量/闪避参数是 `src/genvideo/utils/audio_mix.py` 顶部的常量。
+  音效由标签（`背景音乐 / 音效 / 环境音`）判用途，没有 CLAP 标签时按所在目录（`Audio/bgm`、`Audio/effect`）兜底。
 - **固定走 `ffmpeg` 滤镜链**：切片路径不再逐帧合成，`backend` 参数被忽略（传 `frame` 只会打印提示），
   成片一次性编码，字幕由 libass 整轨烧录。
 - **画面按 fullscreen 铺满**：切片会缩放到成片尺寸并裁切（cover），`card` / `hero` 的布局参数不生效。
-- **开头指定影片**：`media.database.priority_videos` 按格序写影片 id（如 `[7, 8]`），第 1 格优先用影片 7、
+- **开头指定影片**：`media.database.priority_videos` 按格序写影片 id（如 `[7, 8]`，即 `assets.id`），第 1 格优先用影片 7、
   第 2 格优先用影片 8。它只把该影片的切片提到候选最前面，广告过滤 / 时长不足 / 片段去重规则照旧；
   该影片没有可用切片时自动退回正常匹配，日志会打印每格的优先结果。
 - **横竖版跟随 `size`**：横屏成片（`HD_1080P` 等）优先挑横版切片，竖屏成片（`PORTRAIT_1080P`）优先挑竖版切片；
-  判断依据是源片尺寸（`videos.width/height`），只重排候选、不淘汰，同向切片用完后照常落到异向切片。
+  判断依据是源片尺寸（`assets.width/height`），只重排候选、不淘汰，同向切片用完后照常落到异向切片。
   尺寸未知的切片不参与取舍。
 - **一格多镜**：第一镜取内容相关度最高的切片，剩余时长按得分顺序接续下一镜（广告 / 文字卡 /
   本片用过的切片跳过，同一格内不重复），镜与镜之间硬切、格与格之间保留 `transition` 转场；

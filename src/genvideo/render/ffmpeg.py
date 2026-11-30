@@ -21,6 +21,16 @@ from typing import List, Optional, Sequence, Tuple
 from genvideo.render.encoder import build_ffmpeg_encode_args, _ffmpeg_candidates
 from genvideo.render.progress import default_progress_printer, parse_ffmpeg_progress
 from genvideo.render.subtitles_ass import build_ass, escape_filter_path, resolve_font
+from genvideo.utils.audio_mix import (
+    DUCK_ATTACK_MS,
+    DUCK_RATIO,
+    DUCK_RELEASE_MS,
+    DUCK_THRESHOLD,
+    TRANSITION_DIP_GAIN,
+    TRANSITION_DIP_LEAD,
+    TRANSITION_DIP_TAIL,
+    AudioPlan,
+)
 from genvideo.utils.fit_utils import fit_filter
 from genvideo.utils.layouts import render_layout_static
 from genvideo.utils.media_utils import ensure_parent_dir, MediaType
@@ -42,6 +52,7 @@ def render_slideshow_ffmpeg(
     layout_name: str = "fullscreen",
     layout_options: Optional[dict] = None,
     segment_transitions: Optional[Sequence[float]] = None,
+    audio_plan: Optional[AudioPlan] = None,
 ) -> None:
     """
     用纯 ffmpeg 滤镜链渲染轮播视频（图片段或视频段）。
@@ -56,6 +67,7 @@ def render_slideshow_ffmpeg(
         transition_duration: 默认转场时长（秒），segment_transitions 未给时所有接缝都用它
         segment_transitions: 逐接缝的转场时长（长度 = 段数 - 1，0 = 硬切）；
             切片段接续换镜时用它把「格内硬切、格间转场」分开
+        audio_plan: 背景音乐 / 音效层（None 表示只有旁白）
         subtitle_path: 字幕文件（.srt/.ass），None 表示不叠加
         subtitle_options: 字幕样式（font_size/bottom_ratio/text_color/stroke_width）
         encoder / preset / bitrate: 编码参数
@@ -105,6 +117,7 @@ def render_slideshow_ffmpeg(
             hero_rect=static["hero_rect"],
             fit=(layout_options or {}).get("fit") or "cover",
             transitions=segment_transitions,
+            audio_plan=audio_plan,
         )
         ensure_parent_dir(output_path)
         print("ffmpeg 命令:", " ".join(command))
@@ -230,6 +243,123 @@ def _prepare_ass(
     return ass_path, fontsdir, tmpdir
 
 
+# 音频滤镜统一到 48kHz / 立体声 / fltp：sidechaincompress 与 amix 都要求两路格式一致
+_AUDIO_FORMAT = "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000"
+# 立体声化单独用 pan 完成：mono→stereo 走 aformat 会被 swr 衰减 3dB（旁白变小），
+# 用 pan 复制声道可以保持原电平
+_PAN_MONO = "pan=stereo|c0=c0|c1=c0"
+_PAN_STEREO = "pan=stereo|c0=c0|c1=c1"
+
+
+def _audio_format_filter(path: str) -> str:
+    """按源声道布局挑立体声化滤镜：mono 复制声道（保持电平），立体声直通"""
+    layout = "stereo"
+    try:
+        import av
+
+        with av.open(path) as container:
+            stream = container.streams.audio[0]
+            name = stream.layout.name if stream.layout is not None else ""
+            layout = name or "stereo"
+    except Exception:
+        # 探不到布局时按立体声处理：即使误判也不会衰减电平
+        layout = "stereo"
+    if layout == "mono":
+        return f"{_AUDIO_FORMAT},{_PAN_MONO}"
+    if layout in ("stereo", "2.0"):
+        return f"{_AUDIO_FORMAT},{_PAN_STEREO}"
+    # 5.1 等多声道：交给 swr 下混
+    return f"{_AUDIO_FORMAT}:channel_layouts=stereo"
+
+
+def _build_audio_filters(
+    vo_path: str,
+    vo_idx: int,
+    bgm_idx: Optional[int],
+    sfx_indexes: Sequence[int],
+    total: float,
+    plan: AudioPlan,
+) -> Tuple[str, str]:
+    """
+    组装音频滤镜链。
+
+    BGM 先按旁白闪避（sidechaincompress），再在每处音效上用 volume 时间线挖一个"断口"，
+    最后与旁白、音效混成 [aout]；没有 BGM 时只把旁白与音效相加。
+
+    断口刻意不用 sidechain：sidechaincompress 对带 adelay 的短 key 会错位（实测输出被推迟，
+    还会把时长翻倍），而音效的时间点是已知的，直接用 t 门控更准。
+
+    返回:
+        (filter 片段, 输出标签)
+    """
+    parts: List[str] = []
+
+    if bgm_idx is not None:
+        # 旁白既要当闪避 key，又要参与最终混音
+        parts.append(f"[{vo_idx}:a]{_audio_format_filter(vo_path)},asplit=2[vok][voo]")
+    else:
+        parts.append(f"[{vo_idx}:a]{_audio_format_filter(vo_path)}[voo]")
+
+    sfx_out: Optional[str] = None
+    if sfx_indexes:
+        for n, (idx, event) in enumerate(zip(sfx_indexes, plan.sfx)):
+            delay_ms = max(0, int(round(event.at * 1000)))
+            parts.append(
+                f"[{idx}:a]{_audio_format_filter(event.path)},"
+                f"atrim=0:{event.duration:.4f},asetpts=PTS-STARTPTS,"
+                f"volume={event.gain_db:.2f}dB,adelay={delay_ms}:all=1[fx{n}]"
+            )
+        inputs = "".join(f"[fx{n}]" for n in range(len(sfx_indexes)))
+        parts.append(
+            f"{inputs}amix=inputs={len(sfx_indexes)}:normalize=0:dropout_transition=0[fxm]"
+        )
+        sfx_out = "[fxm]"
+
+    if bgm_idx is not None:
+        bgm = plan.bgm
+        chain = (
+            f"[{bgm_idx}:a]{_audio_format_filter(bgm.path)},"
+            f"atrim=0:{bgm.duration:.4f},asetpts=PTS-STARTPTS"
+        )
+        if bgm.loop:
+            # 输入已截到这段素材，按 48kHz 样本数循环铺满全片
+            samples = max(1, int(round(bgm.duration * 48000)))
+            chain += f",aloop=loop=-1:size={samples}"
+        chain += f",volume={bgm.gain_db:.2f}dB"
+        if bgm.fade_in > 0:
+            chain += f",afade=t=in:st=0:d={bgm.fade_in:.2f}"
+        if bgm.fade_out > 0:
+            fade_start = max(0.0, total - bgm.fade_out)
+            chain += f",afade=t=out:st={fade_start:.2f}:d={bgm.fade_out:.2f}"
+        # 转场断口：音效区间内把 BGM 门控压下去，形成"停一拍"
+        for event in plan.sfx:
+            start = max(0.0, event.at - TRANSITION_DIP_LEAD)
+            end = min(total, event.at + event.duration + TRANSITION_DIP_TAIL)
+            if end - start <= 0:
+                continue
+            chain += (
+                f",volume=volume={TRANSITION_DIP_GAIN:.3f}:"
+                f"enable='between(t,{start:.3f},{end:.3f})'"
+            )
+        parts.append(chain + "[bgm]")
+
+        parts.append(
+            f"[bgm][vok]sidechaincompress=threshold={DUCK_THRESHOLD}:"
+            f"ratio={DUCK_RATIO}:attack={DUCK_ATTACK_MS}:release={DUCK_RELEASE_MS}[bgmd]"
+        )
+        mix_inputs = "[bgmd][voo]" + (sfx_out or "")
+        mix_count = 2 + (1 if sfx_out else 0)
+    else:
+        mix_inputs = "[voo]" + (sfx_out or "")
+        mix_count = 1 + (1 if sfx_out else 0)
+
+    parts.append(
+        f"{mix_inputs}amix=inputs={mix_count}:normalize=0:dropout_transition=0,"
+        "alimiter=limit=0.95:level=0[aout]"
+    )
+    return ";".join(parts), "[aout]"
+
+
 def _build_command(
     media_items: Sequence,
     durations: List[float],
@@ -248,6 +378,7 @@ def _build_command(
     hero_rect: Tuple[int, int, int, int],
     fit: str = "cover",
     transitions: Optional[Sequence[float]] = None,
+    audio_plan: Optional[AudioPlan] = None,
 ) -> List[str]:
     """组装完整 ffmpeg 命令（背景/段落输入 + filter_complex + 音频 + 编码）。"""
     n = len(durations)
@@ -275,21 +406,49 @@ def _build_command(
     if mask_path:
         command += ["-loop", "1", "-framerate", str(fps), "-i", mask_path]
 
-    # 音频输入
+    # 音频输入：旁白（必有）+ BGM + 逐个音效事件
     command += ["-i", audio_path]
 
     img_base = n if has_bg else 0
     mask_idx = img_base + n if mask_path else None
     audio_idx = (mask_idx + 1) if mask_idx is not None else (img_base + n)
 
-    command += ["-filter_complex", _build_filter_complex(
+    bgm_idx = None
+    sfx_indexes: List[int] = []
+    if audio_plan is not None:
+        next_idx = audio_idx + 1
+        if audio_plan.bgm is not None:
+            bgm = audio_plan.bgm
+            if bgm.source_start > 0:
+                command += ["-ss", f"{bgm.source_start:.4f}"]
+            # 输入只取这段素材，循环交给滤镜里的 aloop（-stream_loop 会从文件头重放）
+            command += ["-t", f"{bgm.duration:.4f}", "-i", bgm.path]
+            bgm_idx = next_idx
+            next_idx += 1
+        for event in audio_plan.sfx:
+            if event.source_start > 0:
+                command += ["-ss", f"{event.source_start:.4f}"]
+            command += ["-t", f"{event.duration:.4f}", "-i", event.path]
+            sfx_indexes.append(next_idx)
+            next_idx += 1
+
+    filters = _build_filter_complex(
         durations, media_items, size, fps, transition, ass_path, fontsdir,
         img_base=img_base, mask_idx=mask_idx, has_bg=has_bg,
         has_mask=mask_path is not None, hero_rect=hero_rect,
         fit=fit, transitions=transitions,
-    )]
+    )
+
+    audio_label = None
+    if audio_plan is not None and (bgm_idx is not None or sfx_indexes):
+        audio_filters, audio_label = _build_audio_filters(
+            audio_path, audio_idx, bgm_idx, sfx_indexes, total, audio_plan
+        )
+        filters = f"{filters};{audio_filters}"
+
+    command += ["-filter_complex", filters]
     command += ["-map", "[vout]"]
-    command += ["-map", f"{audio_idx}:a:0"]
+    command += ["-map", audio_label or f"{audio_idx}:a:0"]
 
     command += build_ffmpeg_encode_args(encoder, preset, bitrate)
     command += ["-c:a", "aac", "-b:a", "192k", "-r", str(fps)]
