@@ -29,6 +29,7 @@ from genvideo.utils.audio_mix import (
     TRANSITION_DIP_GAIN,
     TRANSITION_DIP_LEAD,
     TRANSITION_DIP_TAIL,
+    AudioEvent,
     AudioPlan,
 )
 from genvideo.utils.fit_utils import fit_filter
@@ -46,6 +47,7 @@ def render_slideshow_ffmpeg(
     transition_duration: float,
     subtitle_path: Optional[str] = None,
     subtitle_options: Optional[dict] = None,
+    subtitle_cues: Optional[Sequence] = None,
     encoder: str = "libx264",
     preset: Optional[str] = None,
     bitrate: Optional[str] = None,
@@ -67,8 +69,9 @@ def render_slideshow_ffmpeg(
         transition_duration: 默认转场时长（秒），segment_transitions 未给时所有接缝都用它
         segment_transitions: 逐接缝的转场时长（长度 = 段数 - 1，0 = 硬切）；
             切片段接续换镜时用它把「格内硬切、格间转场」分开
-        audio_plan: 背景音乐 / 音效层（None 表示只有旁白）
+        audio_plan: 多轨混音计划（None 表示只有旁白）
         subtitle_path: 字幕文件（.srt/.ass），None 表示不叠加
+        subtitle_cues: 已解析（且已挪到项目时间轴）的字幕条目；给了就不再读文件
         subtitle_options: 字幕样式（font_size/bottom_ratio/text_color/stroke_width）
         encoder / preset / bitrate: 编码参数
         layout_name: 布局组件名（fullscreen / card / hero），与 frame 后端共用同一套定义
@@ -96,7 +99,7 @@ def render_slideshow_ffmpeg(
     bg_path, mask_path, tmpdir = _dump_static(static)
     # 字幕：整轨写成 ASS，交给 libass 一次烧录（底色为直角方框）
     ass_path, fontsdir, sub_tmpdir = _prepare_ass(
-        subtitle_path, stage_size, subtitle_options, sum(durations)
+        subtitle_path, stage_size, subtitle_options, sum(durations), subtitle_cues
     )
     try:
         command = _build_command(
@@ -211,9 +214,13 @@ def _prepare_ass(
     size: Tuple[int, int],
     options: Optional[dict],
     duration: float,
+    cues: Optional[Sequence] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """
     解析字幕并写成临时 .ass（供 libass 的 ``ass`` 滤镜一次烧录）。
+
+    参数:
+        cues: 已解析好的字幕条目（已在项目时间轴上）；None 时从 subtitle_path 读取
 
     返回:
         (ass_path, fontsdir, tmpdir)
@@ -227,7 +234,9 @@ def _prepare_ass(
 
     from genvideo.utils.subtitle_utils import filter_cues, load_subtitles
 
-    cues = filter_cues(load_subtitles(subtitle_path), duration)
+    if cues is None:
+        cues = load_subtitles(subtitle_path)
+    cues = filter_cues(cues, duration)
     if not cues:
         return None, None, None
 
@@ -272,91 +281,233 @@ def _audio_format_filter(path: str) -> str:
     return f"{_AUDIO_FORMAT}:channel_layouts=stereo"
 
 
+def _db_to_linear(db: float) -> float:
+    """分贝 → 线性增益（volume 的表达式按线性幅度算）"""
+    return 10.0 ** (float(db) / 20.0)
+
+
+def _automation_filter(points: Sequence[Tuple[float, float]]) -> Optional[str]:
+    """
+    音量自动化 → ``volume='表达式':eval=frame`` 的滤镜片段。
+
+    关键点之间线性插值（分贝先转线性再插值，否则听感不是等速变化）；
+    只给一个点就是常量增益，没有点返回 None。
+    """
+    values = sorted(((float(t), _db_to_linear(db)) for t, db in points), key=lambda item: item[0])
+    deduped: List[Tuple[float, float]] = []
+    for t, value in values:
+        if deduped and abs(t - deduped[-1][0]) < 1e-6:
+            deduped[-1] = (t, value)
+            continue
+        deduped.append((t, value))
+    if not deduped:
+        return None
+    if len(deduped) == 1:
+        return f"volume=volume={deduped[0][1]:.6f}"
+
+    # 从最后一个关键点往回套 if：t 落在哪一段就取那一段的线性增益
+    expression = f"{deduped[-1][1]:.6f}"
+    for index in range(len(deduped) - 2, -1, -1):
+        t0, v0 = deduped[index]
+        t1, v1 = deduped[index + 1]
+        span = t1 - t0
+        if span <= 0:
+            continue
+        ramp = f"{v0:.6f}+({v1 - v0:.6f})*(t-{t0:.4f})/{span:.4f}"
+        expression = f"if(lt(t,{t0:.4f}),{v0:.6f},if(lt(t,{t1:.4f}),{ramp},{expression}))"
+    return f"volume=volume='{expression}':eval=frame"
+
+
+def _event_chain(source: str, event: AudioEvent) -> str:
+    """
+    一个事件从源标签到「已定位、已调好音量」的滤镜片段。
+
+    ``source`` 是这条素材的输入标签（同一文件的多条剪辑由 asplit 分发过来），
+    所以这里只做 atrim（按 source_start 精确取段）——不再用 -ss 逐事件重开输入。
+    """
+    chain = (
+        f"{source}atrim=start={event.source_start:.4f}:"
+        f"end={event.source_end:.4f},asetpts=PTS-STARTPTS"
+    )
+    if event.loop:
+        # 素材段按 48kHz 样本数循环，再收到 duration（时间轴上的占用长度）。
+        # 必须显式 atrim：aloop 是无限流，不收口的话 amix 会等到其它有限输入
+        # 都结束才收，尾巴就没了。
+        samples = max(1, int(round(event.material_length * 48000)))
+        chain += f",aloop=loop=-1:size={samples},atrim=duration={event.duration:.4f}"
+    if event.gain_db:
+        chain += f",volume={event.gain_db:.2f}dB"
+    if event.fade_in > 0:
+        chain += f",afade=t=in:st=0:d={event.fade_in:.2f}"
+    if event.fade_out > 0:
+        fade_start = max(0.0, event.duration - event.fade_out)
+        chain += f",afade=t=out:st={fade_start:.2f}:d={event.fade_out:.2f}"
+    if event.at > 0:
+        chain += f",adelay={int(round(event.at * 1000))}:all=1"
+    if event.automation:
+        # 事件级包络（避让旁白用）：时间点已经是项目时间轴，必须在 adelay 之后套
+        automation = _automation_filter(event.automation)
+        if automation:
+            chain += f",{automation}"
+    return chain
+
+
 def _build_audio_filters(
-    vo_path: str,
-    vo_idx: int,
-    bgm_idx: Optional[int],
-    sfx_indexes: Sequence[int],
+    narration: Sequence,
+    tracks: Sequence,
     total: float,
-    plan: AudioPlan,
+    source_index: dict,
 ) -> Tuple[str, str]:
     """
-    组装音频滤镜链。
+    组装多轨音频滤镜链。
 
-    BGM 先按旁白闪避（sidechaincompress），再在每处音效上用 volume 时间线挖一个"断口"，
-    最后与旁白、音效混成 [aout]；没有 BGM 时只把旁白与音效相加。
+    结构（旁白是一条普通轨道，只是它还能当侧链 key）：
 
-    断口刻意不用 sidechain：sidechaincompress 对带 adelay 的短 key 会错位（实测输出被推迟，
-    还会把时长翻倍），而音效的时间点是已知的，直接用 t 门控更准。
+        素材输入 → asplit（同一文件被多条剪辑使用时只解码一次）
+        旁白剪辑 → amix → [narr]（需要闪避时再 asplit 成 key / 混音两路）
+        每条轨道 → 剪辑 amix → 轨道增益 → 音量自动化 → 转场断口 →（旁白侧链闪避）→ bus
+        [narr][bus…] → amix → alimiter(level=0) → [aout]
+
+    断口用 ``volume`` 时间线门控而不是 sidechain：sidechaincompress 对带 adelay 的短 key
+    会错位（实测输出被推迟、时长翻倍），而转场时间点是已知的，直接按 t 门控更准。
 
     返回:
         (filter 片段, 输出标签)
     """
     parts: List[str] = []
 
-    if bgm_idx is not None:
-        # 旁白既要当闪避 key，又要参与最终混音
-        parts.append(f"[{vo_idx}:a]{_audio_format_filter(vo_path)},asplit=2[vok][voo]")
-    else:
-        parts.append(f"[{vo_idx}:a]{_audio_format_filter(vo_path)}[voo]")
+    # 1. 同一素材文件只开一次输入：按 path 分组后 asplit 分发
+    groups: List[Tuple[str, List[Tuple[str, object]]]] = []
+    index_of_group: dict = {}
 
-    sfx_out: Optional[str] = None
-    if sfx_indexes:
-        for n, (idx, event) in enumerate(zip(sfx_indexes, plan.sfx)):
-            delay_ms = max(0, int(round(event.at * 1000)))
+    def _register(tag: str, event) -> None:
+        position = index_of_group.get(event.path)
+        if position is None:
+            index_of_group[event.path] = len(groups)
+            groups.append((event.path, [(tag, event)]))
+        else:
+            groups[position][1].append((tag, event))
+
+    narration_tags: List[str] = []
+    for n, event in enumerate(narration):
+        tag = f"nr{n}"
+        narration_tags.append(tag)
+        _register(tag, event)
+
+    track_tags: List[List[str]] = []
+    for t, track in enumerate(tracks):
+        tags: List[str] = []
+        for n, event in enumerate(track.events):
+            tag = f"t{t}_{n}"
+            tags.append(tag)
+            _register(tag, event)
+        track_tags.append(tags)
+
+    for position, (path, items) in enumerate(groups):
+        source_id = source_index[path]
+        if len(items) == 1:
             parts.append(
-                f"[{idx}:a]{_audio_format_filter(event.path)},"
-                f"atrim=0:{event.duration:.4f},asetpts=PTS-STARTPTS,"
-                f"volume={event.gain_db:.2f}dB,adelay={delay_ms}:all=1[fx{n}]"
+                f"[{source_id}:a]{_audio_format_filter(path)}[{items[0][0]}p]"
             )
-        inputs = "".join(f"[fx{n}]" for n in range(len(sfx_indexes)))
-        parts.append(
-            f"{inputs}amix=inputs={len(sfx_indexes)}:normalize=0:dropout_transition=0[fxm]"
-        )
-        sfx_out = "[fxm]"
+            continue
+        labels = "".join(f"[{tag}p]" for tag, _ in items)
+        parts.append(f"[{source_id}:a]{_audio_format_filter(path)},asplit={len(items)}{labels}")
 
-    if bgm_idx is not None:
-        bgm = plan.bgm
-        chain = (
-            f"[{bgm_idx}:a]{_audio_format_filter(bgm.path)},"
-            f"atrim=0:{bgm.duration:.4f},asetpts=PTS-STARTPTS"
-        )
-        if bgm.loop:
-            # 输入已截到这段素材，按 48kHz 样本数循环铺满全片
-            samples = max(1, int(round(bgm.duration * 48000)))
-            chain += f",aloop=loop=-1:size={samples}"
-        chain += f",volume={bgm.gain_db:.2f}dB"
-        if bgm.fade_in > 0:
-            chain += f",afade=t=in:st=0:d={bgm.fade_in:.2f}"
-        if bgm.fade_out > 0:
-            fade_start = max(0.0, total - bgm.fade_out)
-            chain += f",afade=t=out:st={fade_start:.2f}:d={bgm.fade_out:.2f}"
-        # 转场断口：音效区间内把 BGM 门控压下去，形成"停一拍"
-        for event in plan.sfx:
-            start = max(0.0, event.at - TRANSITION_DIP_LEAD)
-            end = min(total, event.at + event.duration + TRANSITION_DIP_TAIL)
-            if end - start <= 0:
-                continue
-            chain += (
-                f",volume=volume={TRANSITION_DIP_GAIN:.3f}:"
-                f"enable='between(t,{start:.3f},{end:.3f})'"
-            )
-        parts.append(chain + "[bgm]")
+    # 2. 每个事件各自的定位片段
+    for _, items in groups:
+        for tag, event in items:
+            parts.append(_event_chain(f"[{tag}p]", event) + f"[{tag}]")
 
-        parts.append(
-            f"[bgm][vok]sidechaincompress=threshold={DUCK_THRESHOLD}:"
-            f"ratio={DUCK_RATIO}:attack={DUCK_ATTACK_MS}:release={DUCK_RELEASE_MS}[bgmd]"
-        )
-        mix_inputs = "[bgmd][voo]" + (sfx_out or "")
-        mix_count = 2 + (1 if sfx_out else 0)
+    # 3. 旁白总线
+    if not narration_tags:
+        # 没有旁白就没有时间轴锚点：只混轨道（compile 不会产出这种工程，这里兜底）
+        mix_label, key_label = None, None
     else:
-        mix_inputs = "[voo]" + (sfx_out or "")
-        mix_count = 1 + (1 if sfx_out else 0)
+        if len(narration_tags) == 1:
+            narration_bus = f"[{narration_tags[0]}]"
+        else:
+            inputs = "".join(f"[{tag}]" for tag in narration_tags)
+            parts.append(
+                f"{inputs}amix=inputs={len(narration_tags)}:normalize=0:"
+                "dropout_transition=0[narr]"
+            )
+            narration_bus = "[narr]"
 
-    parts.append(
-        f"{mix_inputs}amix=inputs={mix_count}:normalize=0:dropout_transition=0,"
-        "alimiter=limit=0.95:level=0[aout]"
-    )
+        # 每个要闪避的轨道各要一份 key（同一个 filter 标签只能被消费一次）
+        key_labels = {}
+        ducking = [index for index, track in enumerate(tracks) if track.duck_under_narration]
+        if ducking:
+            # 侧链 key 必须补静音到项目结尾：sidechaincompress 会随 key 结束而收口，
+            # 不补的话旁白说完音乐就没了（旁白不再是全片的时长基准）
+            pads = "".join(f"[narrpad{index}]" for index in ducking)
+            parts.append(f"{narration_bus}asplit={len(ducking) + 1}{pads}[narrmix]")
+            for index in ducking:
+                parts.append(f"[narrpad{index}]apad=whole_dur={total:.4f}[narrk{index}]")
+                key_labels[index] = f"[narrk{index}]"
+            mix_label = "[narrmix]"
+        else:
+            mix_label = narration_bus
+
+    # 4. 各轨道总线
+    transition_events = [
+        event for track in tracks if track.role == "transition" for event in track.events
+    ]
+    buses: List[str] = []
+    for index, track in enumerate(tracks):
+        tags = track_tags[index]
+        if len(tags) == 1:
+            current = f"[{tags[0]}]"
+        else:
+            inputs = "".join(f"[{tag}]" for tag in tags)
+            parts.append(
+                f"{inputs}amix=inputs={len(tags)}:normalize=0:dropout_transition=0[t{index}x]"
+            )
+            current = f"[t{index}x]"
+
+        effects: List[str] = []
+        if track.gain_db:
+            effects.append(f"volume={track.gain_db:.2f}dB")
+        automation = _automation_filter(track.automation) if track.automation else None
+        if automation:
+            effects.append(automation)
+        # 转场轨自己不会被断口压：音效区间挖的是音乐 / 环境声，不是音效本身
+        if track.dip_under_transition and track.role != "transition":
+            for event in transition_events:
+                start = max(0.0, event.at - TRANSITION_DIP_LEAD)
+                end = min(total, event.at + event.duration + TRANSITION_DIP_TAIL)
+                if end - start <= 0:
+                    continue
+                effects.append(
+                    f"volume=volume={TRANSITION_DIP_GAIN:.3f}:"
+                    f"enable='between(t,{start:.3f},{end:.3f})'"
+                )
+        if effects:
+            parts.append(current + ",".join(effects) + f"[t{index}a]")
+            current = f"[t{index}a]"
+
+        key_label = key_labels.get(index)
+        if key_label:
+            parts.append(
+                f"{current}{key_label}sidechaincompress=threshold={DUCK_THRESHOLD}:"
+                f"ratio={DUCK_RATIO}:attack={DUCK_ATTACK_MS}:release={DUCK_RELEASE_MS}"
+                f"[t{index}d]"
+            )
+            current = f"[t{index}d]"
+        buses.append(current)
+
+    # 5. 总混
+    inputs = (mix_label or "") + "".join(buses)
+    count = (1 if mix_label else 0) + len(buses)
+    if count == 0:
+        raise ValueError("音频计划里没有任何可混音的轨道")
+    if count == 1:
+        # 只有一路时 amix 没有意义（还会多一次重采样），直接串限幅器
+        parts.append(f"{inputs}alimiter=limit=0.95:level=0[aout]")
+    else:
+        parts.append(
+            f"{inputs}amix=inputs={count}:normalize=0:dropout_transition=0,"
+            "alimiter=limit=0.95:level=0[aout]"
+        )
     return ";".join(parts), "[aout]"
 
 
@@ -406,31 +557,33 @@ def _build_command(
     if mask_path:
         command += ["-loop", "1", "-framerate", str(fps), "-i", mask_path]
 
-    # 音频输入：旁白（必有）+ BGM + 逐个音效事件
-    command += ["-i", audio_path]
-
     img_base = n if has_bg else 0
     mask_idx = img_base + n if mask_path else None
     audio_idx = (mask_idx + 1) if mask_idx is not None else (img_base + n)
 
-    bgm_idx = None
-    sfx_indexes: List[int] = []
+    # 音频输入：多轨工程按素材文件去重（同一文件只用一次输入，asplit 分发到各剪辑）；
+    # 没有工程计划时仍然只有一条旁白输入
+    events: List = []
     if audio_plan is not None:
-        next_idx = audio_idx + 1
-        if audio_plan.bgm is not None:
-            bgm = audio_plan.bgm
-            if bgm.source_start > 0:
-                command += ["-ss", f"{bgm.source_start:.4f}"]
-            # 输入只取这段素材，循环交给滤镜里的 aloop（-stream_loop 会从文件头重放）
-            command += ["-t", f"{bgm.duration:.4f}", "-i", bgm.path]
-            bgm_idx = next_idx
+        events.extend(audio_plan.narration)
+        for track in audio_plan.tracks:
+            events.extend(track.events)
+
+    source_index = {}
+    if events:
+        # 每个文件读到「用到的最晚源位置」为止；精确取段交给滤镜里的 atrim
+        # 循环剪辑只取素材段（source_length），不能用时间轴占用长度 duration
+        need = {}
+        for event in events:
+            need[event.path] = max(need.get(event.path, 0.0), event.source_end)
+        next_idx = audio_idx
+        for path, length in need.items():
+            command += ["-t", f"{length:.4f}", "-i", path]
+            source_index[path] = next_idx
             next_idx += 1
-        for event in audio_plan.sfx:
-            if event.source_start > 0:
-                command += ["-ss", f"{event.source_start:.4f}"]
-            command += ["-t", f"{event.duration:.4f}", "-i", event.path]
-            sfx_indexes.append(next_idx)
-            next_idx += 1
+    else:
+        command += ["-i", audio_path]
+        source_index[audio_path] = audio_idx
 
     filters = _build_filter_complex(
         durations, media_items, size, fps, transition, ass_path, fontsdir,
@@ -440,9 +593,9 @@ def _build_command(
     )
 
     audio_label = None
-    if audio_plan is not None and (bgm_idx is not None or sfx_indexes):
+    if audio_plan is not None and not audio_plan.is_empty():
         audio_filters, audio_label = _build_audio_filters(
-            audio_path, audio_idx, bgm_idx, sfx_indexes, total, audio_plan
+            audio_plan.narration, audio_plan.tracks, total, source_index
         )
         filters = f"{filters};{audio_filters}"
 

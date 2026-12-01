@@ -148,6 +148,11 @@ CONFIG_FILENAME = "config.yaml"
 
 # 内置默认值：config.yaml 里没写的键都会回落到这里
 DEFAULT_CONFIG = {
+    # ---- 编排模式（选片与音频共用同一个开关）----
+    # embedding = 向量 + 启发式 | llm = 模型编排（选片：策略层 + 重排；音频：读文稿切节拍挑素材）
+    "mode": "llm",
+    # 编排产物（工程文件）：整片编排的唯一载体；--audio-spec 直接消费它
+    "script": "output/script.yaml",
     # ---- 素材输入 ----
     "media": {
         # 素材目录（图片与视频混放，按文件名排序参与轮播）
@@ -232,11 +237,20 @@ DEFAULT_CONFIG = {
         "bottom_landscape": 0.06,
         "max_width": 0.9,
         "line_spacing": 1.25,
-        "stroke_width": 3,
+        "stroke_width": 0.055,
         "strip_punct": False,
         "text_color": "#FFFFFF",
         "box_color": [0, 0, 0],
         "box_alpha": 150,
+    },
+    # ---- 大模型接口（编排脚本与视频选片共用）----
+    "llm": {
+        "base_url": None,
+        "model": None,
+        "api_key_env": "OPENAI_API_KEY",
+        "timeout": 120,
+        "temperature": 0.2,
+        "retries": 3,
     },
 }
 
@@ -303,6 +317,9 @@ _DURATION_UNITS = {
     "m": 60.0, "min": 60.0, "mins": 60.0, "minute": 60.0, "minutes": 60.0,
     "h": 3600.0, "hr": 3600.0, "hrs": 3600.0, "hour": 3600.0, "hours": 3600.0,
 }
+
+# 编排模式（选片与音频共用）：embedding = 向量 + 启发式 | llm = 模型编排
+MODE_CHOICES = ("embedding", "llm")
 
 # 画面填充方式（类比 CSS background-size），fullscreen 布局与切片背景共用
 FIT_MODES = ("cover", "contain", "fill")
@@ -454,13 +471,18 @@ def subtitle_options(config=None):
     font_size_landscape = section.get("size_landscape")
     return {
         "font_path": section.get("font"),
-        "font_size": int(font_size) if font_size else None,
-        "font_size_landscape": int(font_size_landscape) if font_size_landscape else None,
+        # 字号：<=1 是「占视频高度的比例」，>1 是像素；这里保留原值，换算在渲染层做
+        "font_size": float(font_size) if font_size is not None and font_size != "" else None,
+        "font_size_landscape": (
+            float(font_size_landscape)
+            if font_size_landscape is not None and font_size_landscape != ""
+            else None
+        ),
         "bottom_ratio": float(section.get("bottom", 0.08)),
         "bottom_ratio_landscape": float(section.get("bottom_landscape", section.get("bottom", 0.08))),
         "max_width_ratio": float(section.get("max_width", 0.9)),
         "line_spacing": float(section.get("line_spacing", 1.25)),
-        "stroke_width": int(section.get("stroke_width", 3)),
+        "stroke_width": float(section.get("stroke_width", 0.055)),
         "strip_punct": bool(section.get("strip_punct", False)),
         "text_color": parse_color(section.get("text_color"), 255),
         "box_color": parse_color(section.get("box_color"), section.get("box_alpha", 150)),

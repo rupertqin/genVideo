@@ -367,7 +367,8 @@ class TestSubtitleOptions:
         assert options["bottom_ratio"] == pytest.approx(0.08)
         assert options["max_width_ratio"] == pytest.approx(0.9)
         assert options["line_spacing"] == pytest.approx(1.25)
-        assert options["stroke_width"] == 3
+        # 阴影改成了「字号的比例」：0.055 ≈ 56px 字号下的 3px（换分辨率时等比缩放）
+        assert options["stroke_width"] == pytest.approx(0.055)
         assert options["strip_punct"] is False
         assert options["text_color"] == (255, 255, 255, 255)
         assert options["box_color"] == (0, 0, 0, 150)
@@ -398,6 +399,15 @@ class TestSubtitleOptions:
         assert options["strip_punct"] is True
         assert options["text_color"] == (255, 204, 0, 255)
         assert options["box_color"] == (0, 0, 0, 0)
+
+    def test_ratio_units_kept_as_float(self):
+        """字号 / 阴影用比例单位时不能被取整成 0"""
+        options = subtitle_options(
+            {"subtitle": {"size": 0.021, "size_landscape": 0.052, "stroke_width": 0.055}}
+        )
+        assert options["font_size"] == pytest.approx(0.021)
+        assert options["font_size_landscape"] == pytest.approx(0.052)
+        assert options["stroke_width"] == pytest.approx(0.055)
 
     def test_partial_config_uses_defaults_for_rest(self):
         """只给部分键时其余回落默认"""

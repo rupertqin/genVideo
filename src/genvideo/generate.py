@@ -28,7 +28,11 @@ from genvideo.utils.preview_utils import (
     PreviewSkipped,
     build_preview,
 )
-from genvideo.utils.audio_mix import build_audio_plan
+from genvideo.clip_director import apply_pick, direct_texts, rerank_candidates
+from genvideo.audio.llm import config_from_dict
+from genvideo.audio.compile import compile_project
+from genvideo.audio.runtime import prepare_project, project_cells, shift_cues
+from genvideo.utils.audio_mix import AudioPlan
 from genvideo.utils.clip_utils import (
     EMBEDDING_CACHE_NAME,
     ClipInfo,
@@ -60,6 +64,7 @@ from genvideo.utils.layouts import get_layout, list_layouts
 from genvideo.config import (
     VideoSize,
     FIT_DESCRIPTIONS,
+    MODE_CHOICES,
     parse_fit,
     parse_video_size,
     print_available_sizes,
@@ -342,7 +347,7 @@ def _log_chosen_clip(index, total, start, end, item):
 def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache_dir,
                             stage_size, fps, transition_duration, encoder="auto",
                             preview_dir=None, audio_path=None, fit="cover",
-                            priority_videos=()):
+                            priority_videos=(), llm_config=None, script_text=None):
     """
     每个格子的字幕文字 → 匹配 semantic-video 切片 → 截取成背景视频。
 
@@ -355,6 +360,8 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         audio_path (str): 音频路径（仅用于预览页页头）
         fit (str): 画面填充方式 cover/contain/fill（与 fullscreen 布局同义）
         priority_videos (Sequence[int]): 开头几格优先用的影片 id，按格序对应
+        llm_config (LLMConfig): 给定则让模型参与选片（策略层拼意图 + 重排候选）
+        script_text (str): 原文稿；策略层要读全文
 
     返回:
         (media_items, shot_points, shot_transitions)
@@ -370,6 +377,18 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
     clips = load_clips(clip_db)
     texts = segment_texts(change_points, cues)
     total = len(change_points) - 1
+
+    # 策略层：模型读全文稿，把「这段要什么画面 / 不要什么画面」拼进检索文本
+    if llm_config is not None:
+        texts, sections, design = direct_texts(texts, script_text, llm_config)
+        if design:
+            print(f"  视觉调性: {design}")
+        if sections:
+            for section in sections:
+                print(
+                    f"    #{section['from']}-{section['to']} {section['intent']}"
+                    + (f"（避免: {'、'.join(section['avoid'])}）" if section["avoid"] else "")
+                )
 
     # 格尾转场（最后一格没有）：这一格最后一镜要让出这段重叠时长
     cell_transitions = [
@@ -401,6 +420,15 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         f"（同向 {same_orientation}/{len(clips)} 条）"
     )
 
+    # 重排层：候选按相关度列出来只是参考，模型可回库里任意编号（编造的丢弃）
+    llm_picks = {}
+    clip_library = {clip.clip_id: clip for clip in clips}
+    if llm_config is not None:
+        llm_picks = rerank_candidates(
+            texts, candidates, llm_config, library=clip_library
+        )
+        print(f"  选片重排: 采纳 {len(llm_picks)}/{total} 格")
+
     print("切片匹配:")
     scanner = AdScanner(cache_path=os.path.join(clip_cache_dir, AD_CACHE_NAME))
     cells = []
@@ -418,6 +446,9 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
     for index, options in enumerate(candidates):
         # 先按「影片没出现过」重排，再套用用户指定的优先影片（显式配置优先）
         options = _prefer_unused_films(options, used_videos)
+        # 模型的选择在「显式配置」之前生效：priority_videos 是用户点名的，必须最后说了算
+        # （广告/文字卡过滤仍会把它筛掉，届时顺延下一个候选）
+        options = apply_pick(options, llm_picks.get(index), clip_library)
         options = _prioritize_options(options, priority_videos, index, total)
         (clip, score), skipped, fallback = _pick_candidate(
             options, scanner, index, total, used_ids=used_ids
@@ -597,6 +628,41 @@ def _filter_by_min_interval(points, min_interval):
     return kept
 
 
+_TRACK_LABELS = {
+    "music": "音乐",
+    "ambience": "环境声",
+    "sfx": "音效",
+    "transition": "转场",
+}
+
+
+def _log_audio_plan(plan: AudioPlan) -> None:
+    """打印音频层概况：几条轨道、每条几段、启用了哪些混音处理"""
+    if plan.is_empty():
+        print("音频层: 只有旁白")
+        return
+    print(f"音频层: 旁白 {len(plan.narration)} 段，项目总长 {plan.duration:.2f}s")
+    for track in plan.tracks:
+        notes = []
+        if track.gain_db:
+            notes.append(f"{track.gain_db:+.1f}dB")
+        if track.duck_under_narration:
+            notes.append("旁白闪避")
+        if track.dip_under_transition:
+            notes.append("转场断口")
+        if track.automation:
+            notes.append(f"音量自动化 {len(track.automation)} 点")
+        label = _TRACK_LABELS.get(track.role, track.role)
+        print(
+            f"  轨道 {label}: {len(track.events)} 段"
+            + (f"（{'，'.join(notes)}）" if notes else "")
+        )
+        for event in track.events[:2]:
+            print(f"    {event.at:.2f}s {event.label or os.path.basename(event.path)}")
+        if len(track.events) > 2:
+            print(f"    …共 {len(track.events)} 段")
+
+
 def create_slideshow(media_items, audio_path, output_path,
                      transition_duration=1,
                      stage_size=(1280, 720), fps=30, audio_duration=0,
@@ -612,7 +678,9 @@ def create_slideshow(media_items, audio_path, output_path,
                      media_type="dir", clip_db=None,
                      clip_model=DEFAULT_MEDIA_DATABASE["model"],
                      clip_cache_dir=DEFAULT_MEDIA_DATABASE["cache_dir"],
-                     preview_dir=None, clip_fit="cover", clip_priority_videos=()):
+                     preview_dir=None, clip_fit="cover", clip_priority_videos=(),
+                     audio_mode="llm", script_file=None, audio_spec_path=None,
+                     audio_llm=None, clip_llm=None, script_only=False):
     """
     创建新版 MoviePy 的混合媒体轮播视频
 
@@ -645,6 +713,12 @@ def create_slideshow(media_items, audio_path, output_path,
         preview_dir (str): 给定则只出选片预览（HTML + 快剪视频）并直接返回，不渲染成片
         clip_fit (str): 切片背景的画面填充方式 cover/contain/fill
         clip_priority_videos (Sequence[int]): 开头几格优先用的影片 id（media.database.priority_videos）
+        audio_mode (str): 编排模式 embedding（向量 + 启发式）| llm（模型读文稿编排），取自 config.yaml 顶层 mode
+        script_file (str): 工程文件路径（两种模式都写这里；None = output/script.yaml）
+        audio_spec_path (str): 现成的工程文件，给了就直接用它、不再编排
+        audio_llm (LLMConfig): 模型接口参数（mode=llm 时必填）
+        clip_llm (LLMConfig): 模型接口参数（mode=llm 时才让模型参与选片）
+        script_only (bool): 只编排（写到 script_file）就返回，不选片、不渲染
 
     内部实现适配 v2.x API
     """
@@ -668,6 +742,10 @@ def create_slideshow(media_items, audio_path, output_path,
     print(f"成片时长: {audio_duration} 秒"
           + ("（已按时长配置截断）" if duration_limit is not None else "（完整音频）"))
 
+    # 切片模式的项目时间轴以旁白全长为基准：--duration 只截成片，不该改写工程里旁白的长度
+    # （否则一次 90 秒试跑会把工程存成 90 秒，下次跑全长就只剩 90 秒）
+    narration_length = actual_duration if media_type == "database" else audio_duration
+
     # 切图时机：两种机制，由 switch_mode 选择
     subtitle_cues = None
     switch_points = []
@@ -679,7 +757,7 @@ def create_slideshow(media_items, audio_path, output_path,
             min_interval=min_interval,
         )
         # 截断时长时，只保留时长范围内的切换点，否则会出现超出片尾的分段
-        switch_points = [point for point in switch_points if 0 < point < audio_duration]
+        switch_points = [point for point in switch_points if 0 < point < narration_length]
         print(f"按音频静音切图（停顿时长 >= {min_pause}秒, 间隔 >= {min_interval}秒）")
         print(f"切换时间点: {[round(point, 2) for point in switch_points]}")
     elif script_text:
@@ -703,7 +781,7 @@ def create_slideshow(media_items, audio_path, output_path,
         )
         switch_points = _filter_by_min_interval(switch_points, min_interval)
         # 截断时长时，只保留时长范围内的切换点，否则会出现超出片尾的分段
-        switch_points = [point for point in switch_points if 0 < point < audio_duration]
+        switch_points = [point for point in switch_points if 0 < point < narration_length]
         print(
             f"按原文稿切图（段落 {len(paragraphs)} 个，段落字数 > {min_switch_chars}，"
             f"段末停顿 >= {min_pause}秒，间隔 >= {min_interval}秒）"
@@ -713,7 +791,51 @@ def create_slideshow(media_items, audio_path, output_path,
         raise ValueError("switch_mode='paragraph' 需要提供原文稿（script_text）")
 
     print(f"切换点数量: {len(switch_points)}")
-    change_points = [0.0] + switch_points + [audio_duration]
+
+    # ---- 项目时间轴：旁白只是其中一条轨道（media.type=database）----
+    # dir 模式没有多轨音频，仍然是「旁白多长、片子多长」；切片模式则把旁白源时间映射到
+    # 项目时间轴：旁白可以被摆到任意位置，留白与无人声区间各自成格。
+    project = None
+    project_total = audio_duration
+    if media_type == "database":
+        # 模型编排要读字幕把「原文摘句」定位成秒；没有字幕就只能整段留白
+        audio_cues = subtitle_cues
+        if audio_cues is None:
+            audio_cues = (
+                load_subtitles(script_srt_path or subtitle_path)
+                if (script_srt_path or subtitle_path)
+                else []
+            )
+        project = prepare_project(
+            narration_path=audio_path,
+            narration_duration=narration_length,
+            total_duration=narration_length,
+            units=load_audio_units(clip_db),
+            cut_points=switch_points,
+            spec_path=audio_spec_path,
+            mode=audio_mode,
+            llm_config=audio_llm,
+            script_text=script_text,
+            cues=audio_cues,
+            out_path=script_file,
+            db_path=clip_db,
+        )
+        project_total = project.resolved_duration()
+        if duration_limit is not None:
+            project_total = min(project_total, duration_limit)
+        switch_points = project_cells(project, switch_points, project_total)
+        print(
+            f"项目时间轴: 总长 {project_total:.2f}s（旁白 {narration_length:.2f}s）"
+        )
+        gaps = project.narration_gaps(project_total)
+        if gaps:
+            print("无人声区间: " + "、".join(f"{start:.2f}-{end:.2f}s" for start, end in gaps))
+        print(f"切换时间点（项目时间轴）: {[round(point, 2) for point in switch_points]}")
+        if script_only:
+            print("只编排: 停止在编排产物，跳过选片与渲染")
+            return
+
+    change_points = [0.0] + switch_points + [project_total]
 
     # ---- 背景来源：semantic-video 切片（每格由一个或多个镜头接续覆盖）----
     # render_points / render_transitions 是喂给渲染层的时间轴：默认与格子一致，
@@ -734,6 +856,8 @@ def create_slideshow(media_items, audio_path, output_path,
         if subtitle_cues is None:
             cue_path = script_srt_path or subtitle_path
             subtitle_cues = load_subtitles(cue_path) if cue_path else []
+        # 字幕跟着旁白挪到项目时间轴（旁白整段在 0 时就是原样，不会变）
+        subtitle_cues = shift_cues(project, subtitle_cues, project_total)
         _t_clip = time.time()
         media_items, render_points, render_transitions = _build_clip_media_items(
             change_points,
@@ -749,26 +873,14 @@ def create_slideshow(media_items, audio_path, output_path,
             audio_path=audio_path,
             fit=clip_fit,
             priority_videos=clip_priority_videos,
+            llm_config=clip_llm,
+            script_text=script_text,
         )
         print(f"[计时] 切片截取: {time.time() - _t_clip:.1f}s")
 
-        # 音频层：BGM 铺满全片 + 转场音效结束在每个切换点上（不改动旁白时间轴）
-        audio_units = load_audio_units(clip_db)
-        audio_plan = build_audio_plan(
-            audio_units, change_points[-1] if change_points else 0.0, change_points[1:-1]
-        )
-        if audio_plan.bgm is not None:
-            print(
-                f"音频层: BGM {audio_plan.bgm.label}"
-                f"（增益 {audio_plan.bgm.gain_db:+.1f}dB，循环铺满，旁白触发闪避，音效区间挖断口）"
-            )
-        else:
-            print("音频层: 库里没有背景音乐，只有旁白")
-        if audio_plan.sfx:
-            print(
-                f"音频层: 转场音效 {len(audio_plan.sfx)} 处"
-                f"（{audio_plan.sfx[0].label}，结束在每个切换点上）"
-            )
+        # 音频层：多轨工程编译成混音计划（旁白 / 音乐 / 环境声 / 音效 / 转场）
+        audio_plan = compile_project(project, duration=project_total)
+        _log_audio_plan(audio_plan)
 
         if preview_dir:
             print("预览模式: 只输出选片预览，不渲染成片")
@@ -806,6 +918,7 @@ def create_slideshow(media_items, audio_path, output_path,
             segment_transitions=render_transitions,
             audio_plan=audio_plan,
             subtitle_path=subtitle_path,
+            subtitle_cues=subtitle_cues,
             subtitle_options=subtitle_options,
             encoder=encoder,
             preset=preset,
@@ -983,6 +1096,12 @@ def main(argv=None):
                              f' (config.yaml: backend = {CFG.get("backend", "frame")})')
     parser.add_argument('--preview', action='store_true',
                         help='只做选片与广告过滤，输出预览（output/preview/index.html + clips_preview.mp4），不渲染成片')
+    parser.add_argument('--script-only', action='store_true',
+                        help='只编排：写出编排脚本后退出，不选片、不渲染'
+                             '（配合 --audio-spec 使用：先 --script-only 出文件，改完再 --audio-spec 渲染）')
+    parser.add_argument('--audio-spec', default=None,
+                        help='第二步：直接用一个现成的音频工程文件（YAML/JSON）渲染，不再编排'
+                             '（配合 --script-only：先出文件、改完再用它渲染）')
     parser.add_argument('--subtitles', dest='subtitles', default=sub_cfg["path"],
                         help='字幕文件路径 (默认: 自动查找与音频同名的 .srt)')
     parser.add_argument('--no-subtitles', dest='subtitles_enabled', action='store_false',
@@ -1091,6 +1210,39 @@ def main(argv=None):
         print(f"      请先运行 scripts/cp-audio.sh 从 CosyVoice 同步，或用 --audio 指定。")
         raise SystemExit(1)
 
+    # 编排模式：选片与音频共用 config.yaml 顶层的一个开关
+    MODE = str(CFG.get("mode") or "llm").strip().lower()
+    if MODE not in MODE_CHOICES:
+        print(f"错误: 未知编排模式 `{MODE}`（可用: {', '.join(MODE_CHOICES)}）")
+        raise SystemExit(1)
+
+    # 音频工程：模式同 MODE，产物是编排的工程文件
+    AUDIO_SPEC_PATH = args.audio_spec
+    SCRIPT_FILE = CFG.get("script") or "output/script.yaml"
+
+    # 只编排：两步流程的第一步（出工程文件，改完再用 --audio-spec 渲染）
+    if args.script_only:
+        if MEDIA_TYPE != "database":
+            print("错误: --script-only 需要 media.type=database（dir 模式没有编排产物）")
+            raise SystemExit(1)
+        if args.audio_spec:
+            print(
+                "错误: --script-only 负责编排并写工程文件，--audio-spec 负责直接用现成工程渲染，"
+                "二者不能同时用"
+            )
+            raise SystemExit(1)
+        if args.preview:
+            print("错误: --script-only 只写工程文件，不与 --preview 同用")
+            raise SystemExit(1)
+
+    # 大模型接口（音频编排与选片共用）
+    LLM_CFG = {k: v for k, v in (CFG.get("llm") or {}).items() if v is not None}
+    AUDIO_LLM_CFG = config_from_dict(LLM_CFG)
+
+    # 视频选片：模式同 MODE
+    CLIP_LLM = config_from_dict(LLM_CFG) if MODE == "llm" else None
+    print(f"编排: {MODE}（config.yaml: mode）")
+
     # 切图机制：switch.mode = paragraph（原文稿段落）| silence（音频静音）
     switch_user = {k: v for k, v in (CFG.get("switch") or {}).items() if v is not None}
     SWITCH_CFG = merge_config(DEFAULT_CONFIG["switch"], switch_user)
@@ -1144,7 +1296,7 @@ def main(argv=None):
     SUBTITLE_OPTIONS = subtitle_options(CFG)
     SUBTITLE_OPTIONS.update(
         font_path=args.subtitle_font,
-        font_size=int(args.subtitle_size) if args.subtitle_size else None,
+        font_size=float(args.subtitle_size) if args.subtitle_size else None,
         bottom_ratio=args.subtitle_bottom,
     )
 
@@ -1228,6 +1380,8 @@ def main(argv=None):
         print(f"  素材类型: database（切片库 {DATABASE_CFG['db']}，模型 {DATABASE_CFG['model']}）")
         if CLIP_PRIORITY_VIDEOS:
             print(f"  优先影片: 前 {len(CLIP_PRIORITY_VIDEOS)} 格 {CLIP_PRIORITY_VIDEOS}")
+        audio_desc = f"直接用 {AUDIO_SPEC_PATH}" if AUDIO_SPEC_PATH else MODE
+        print(f"  编排: {audio_desc} → {SCRIPT_FILE}")
     else:
         print("  素材类型: dir（本地素材轮播）")
     if SWITCH_MODE == "silence":
@@ -1282,6 +1436,12 @@ def main(argv=None):
         preview_dir=PREVIEW_DIR,
         clip_fit=FULLSCREEN_FIT,
         clip_priority_videos=CLIP_PRIORITY_VIDEOS,
+        audio_mode=MODE,
+        script_file=SCRIPT_FILE,
+        audio_spec_path=AUDIO_SPEC_PATH,
+        audio_llm=AUDIO_LLM_CFG,
+        clip_llm=CLIP_LLM,
+        script_only=args.script_only,
         **SWITCH_OPTIONS,
     )
 
@@ -1291,7 +1451,12 @@ def main(argv=None):
     seconds = elapsed_time % 60
 
     print("=" * 60)
-    if PREVIEW_DIR:
+    if args.script_only:
+        print("✓ 编排脚本已生成")
+        print(f"  总耗时: {minutes} 分 {seconds:.2f} 秒")
+        print(f"  工程文件: {SCRIPT_FILE}")
+        print(f"  下一步: python -m genvideo --audio-spec {SCRIPT_FILE}")
+    elif PREVIEW_DIR:
         print(f"✓ 预览生成完成！")
         print(f"  总耗时: {minutes} 分 {seconds:.2f} 秒")
         print(f"  预览页面: {os.path.join(PREVIEW_DIR, 'index.html')}")

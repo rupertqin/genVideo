@@ -8,7 +8,7 @@ import pytest
 from genvideo.render import encoder as encoder_mod
 from genvideo.render import ffmpeg as ffmpeg_mod
 from genvideo.render import progress as progress_mod
-from genvideo.utils.audio_mix import AudioEvent, AudioPlan
+from genvideo.utils.audio_mix import AudioEvent, AudioPlan, AudioTrackPlan
 from genvideo.utils.media_utils import MediaType
 
 
@@ -278,7 +278,7 @@ class TestBuildCommand:
 
 
 class TestAudioPlanCommand:
-    """音频层（BGM + 音效 + 闪避）在 ffmpeg 命令里的接线"""
+    """多轨音频计划（旁白 + 音乐 / 环境声 / 音效 / 转场）在 ffmpeg 命令里的接线"""
 
     def _command(self, plan, durations=(45.0, 45.0)):
         return ffmpeg_mod._build_command(
@@ -293,77 +293,173 @@ class TestAudioPlanCommand:
             SimpleNamespace(path=f"/tmp/m{i}.mp4", media_type=media_type) for i in range(count)
         ]
 
+    @staticmethod
+    def _plan(narration=None, tracks=None, duration=90.0):
+        if narration is None:
+            narration = [AudioEvent(path="audio.m4a", at=0.0, duration=90.0)]
+        return AudioPlan(narration=narration, tracks=tracks or [], duration=duration)
+
+    @staticmethod
+    def _filters(command):
+        return command[command.index("-filter_complex") + 1]
+
     def test_without_plan_maps_narration_directly(self):
         command = self._command(None)
         assert "2:a:0" in command
 
-    def test_bgm_input_loops_and_is_ducked(self):
-        plan = AudioPlan(
-            bgm=AudioEvent(
-                path="/tmp/bgm.wav", at=0.0, duration=15.0,
-                gain_db=0.5, loop=True, fade_in=1.5, fade_out=2.0,
-            )
+    def test_narration_only_skips_amix(self):
+        """只有旁白时不必 amix（单路直通限幅器），也没有侧链闪避"""
+        command = self._command(self._plan())
+        filters = self._filters(command)
+
+        assert "[2:a]aresample=48000" in filters  # 旁白（两个视频段之后）
+        assert "atrim=start=0.0000:end=90.0000" in filters
+        assert "sidechaincompress" not in filters
+        assert "alimiter=limit=0.95:level=0" in filters
+        assert "[aout]" in command
+
+    def test_music_track_loops_ducks_and_dips(self):
+        plan = self._plan(
+            tracks=[
+                AudioTrackPlan(
+                    role="music",
+                    gain_db=-3.0,
+                    duck_under_narration=True,
+                    dip_under_transition=True,
+                    events=[
+                        AudioEvent(
+                            path="/tmp/bgm.wav", at=0.0, duration=90.0,
+                            loop=True, source_length=15.0, fade_in=1.5, fade_out=2.0,
+                        )
+                    ],
+                ),
+                AudioTrackPlan(
+                    role="transition",
+                    events=[AudioEvent(path="/tmp/whoosh.wav", at=7.68, duration=2.32)],
+                ),
+            ]
         )
 
         command = self._command(plan)
         bgm_index = command.index("/tmp/bgm.wav")
-        # 输入只取素材段，循环交给 aloop（-stream_loop 会从文件头重放）
+        # 输入只取用到的源范围，精确取段交给 atrim；循环交给 aloop
         assert command[bgm_index - 3:bgm_index] == ["-t", "15.0000", "-i"]
 
-        filters = command[command.index("-filter_complex") + 1]
-        assert "[2:a]aresample=48000" in filters  # 旁白（两个视频段之后）
-        assert "[3:a]aresample=48000" in filters  # BGM（旁白之后）
+        filters = self._filters(command)
         assert "aloop=loop=-1:size=720000" in filters
-        assert "sidechaincompress" in filters
         assert "afade=t=in:st=0:d=1.50" in filters
-        assert "afade=t=out:st=88.00:d=2.00" in filters
-        assert "[aout]" in command
-
-    def test_sfx_delayed_to_cut_point_and_ducked(self):
-        plan = AudioPlan(
-            bgm=AudioEvent(path="/tmp/bgm.wav", at=0.0, duration=90.0, gain_db=0.0),
-            sfx=[AudioEvent(path="/tmp/whoosh.wav", at=7.68, duration=2.32, gain_db=-3.0)],
-        )
-
-        command = self._command(plan)
-        filters = command[command.index("-filter_complex") + 1]
-        assert "atrim=0:2.3200" in filters
-        assert "adelay=7680:all=1" in filters
-        # BGM 按旁白闪避，再在音效区间用时间线门控挖断口
-        assert "[bgm][vok]sidechaincompress" in filters
+        assert "afade=t=out:st=88.00:d=2.00" in filters  # 循环轨道按项目结尾淡出
+        assert "volume=-3.00dB" in filters
+        # 旁白当侧链 key（补静音到项目结尾，否则音乐跟着旁白一起收口），音乐总线被压
+        assert "[nr0]asplit=2[narrpad0][narrmix]" in filters
+        assert "[narrpad0]apad=whole_dur=90.0000[narrk0]" in filters
+        assert "[t0a][narrk0]sidechaincompress" in filters
+        # 转场音效区间挖断口
         assert "volume=volume=0.280:enable='between(t,7.580,10.200)'" in filters
-        assert "[bgmd][voo][fxm]amix" in filters
-        assert "alimiter=limit=0.95" in filters
+        # 总混：旁白 + 音乐（已闪避）+ 转场
+        assert "[narrmix][t0d][t1_0]amix=inputs=3" in filters
 
-    def test_sfx_only_skips_ducking(self):
-        plan = AudioPlan(
-            sfx=[AudioEvent(path="/tmp/whoosh.wav", at=1.0, duration=2.32, gain_db=-3.0)]
+    def test_track_without_ducking_skips_sidechain(self):
+        plan = self._plan(
+            tracks=[
+                AudioTrackPlan(
+                    role="sfx",
+                    events=[AudioEvent(path="/tmp/whoosh.wav", at=1.0, duration=2.32)],
+                )
+            ]
         )
 
-        command = self._command(plan)
-        filters = command[command.index("-filter_complex") + 1]
+        filters = self._filters(self._command(plan))
         assert "sidechaincompress" not in filters
-        assert "amix=inputs=2" in filters
-        assert "[aout]" in command
+        assert "adelay=1000:all=1" in filters
+        assert "[nr0][t0_0]amix=inputs=2" in filters
 
-    def test_sfx_segment_uses_source_start(self):
-        """库里把音频切成段时，按 start_time 从源文件偏移取，而不是从头播"""
-        plan = AudioPlan(
-            sfx=[AudioEvent(path="/tmp/whoosh.wav", at=1.0, duration=2.0, source_start=5.0)]
+    def test_segment_uses_source_start_via_atrim(self):
+        """库里把音频切成段时，用 atrim 按 source_start 精确取，不重开输入"""
+        plan = self._plan(
+            tracks=[
+                AudioTrackPlan(
+                    role="sfx",
+                    events=[
+                        AudioEvent(path="/tmp/whoosh.wav", at=1.0, duration=2.0, source_start=5.0)
+                    ],
+                )
+            ]
         )
 
         command = self._command(plan)
         index = command.index("/tmp/whoosh.wav")
-        assert command[index - 5:index] == ["-ss", "5.0000", "-t", "2.0000", "-i"]
+        assert command[index - 3:index] == ["-t", "7.0000", "-i"]
+        assert "atrim=start=5.0000:end=7.0000" in self._filters(command)
 
-    def test_bgm_without_sfx_has_no_gap_stage(self):
-        """没有音效时不加第二级断口（否则 BGM 全程被压）"""
-        plan = AudioPlan(
-            bgm=AudioEvent(path="/tmp/bgm.wav", at=0.0, duration=15.0, loop=True)
+    def test_same_asset_used_twice_is_opened_once(self):
+        """同一素材在时间轴上出现两次：只解码一次，asplit 分发"""
+        plan = self._plan(
+            tracks=[
+                AudioTrackPlan(
+                    role="ambience",
+                    events=[
+                        AudioEvent(path="/tmp/wind.wav", at=0.0, duration=20.0, fade_in=3.0),
+                        AudioEvent(path="/tmp/wind.wav", at=40.0, duration=10.0, source_start=5.0),
+                    ],
+                )
+            ]
         )
 
         command = self._command(plan)
-        filters = command[command.index("-filter_complex") + 1]
-        assert "sidechaincompress" in filters
-        assert "[bgmd][voo]amix" in filters
+        assert command.count("/tmp/wind.wav") == 1
+        filters = self._filters(command)
+        assert "asplit=2[t0_0p][t0_1p]" in filters
+
+    def test_automation_becomes_volume_expression(self):
+        """音量自动化编译成按帧求值的 volume 表达式"""
+        plan = self._plan(
+            tracks=[
+                AudioTrackPlan(
+                    role="music",
+                    automation=[(0.0, -12.0), (12.0, 0.0)],
+                    events=[AudioEvent(path="/tmp/bgm.wav", at=0.0, duration=15.0)],
+                )
+            ]
+        )
+
+        filters = self._filters(self._command(plan))
+        assert "volume=volume='if(lt(t,0.0000),0.251189," in filters
+        assert "eval=frame" in filters
+
+    def test_multiple_ducking_tracks_each_get_their_own_key(self):
+        """两条轨道都要闪避时，侧链 key 必须 asplit 成两份（标签只能消费一次）"""
+        plan = self._plan(
+            tracks=[
+                AudioTrackPlan(
+                    role="music",
+                    duck_under_narration=True,
+                    events=[AudioEvent(path="/tmp/bgm.wav", at=0.0, duration=15.0)],
+                ),
+                AudioTrackPlan(
+                    role="ambience",
+                    duck_under_narration=True,
+                    events=[AudioEvent(path="/tmp/rain.wav", at=0.0, duration=15.0)],
+                ),
+            ]
+        )
+
+        filters = self._filters(self._command(plan))
+        assert "[nr0]asplit=3[narrpad0][narrpad1][narrmix]" in filters
+        assert "[t0_0][narrk0]sidechaincompress" in filters
+        assert "[t1_0][narrk1]sidechaincompress" in filters
+
+    def test_transition_track_is_never_dipped(self):
+        """转场轨自己不该被断口压（否则音效被挖掉一半）"""
+        plan = self._plan(
+            tracks=[
+                AudioTrackPlan(
+                    role="transition",
+                    dip_under_transition=True,
+                    events=[AudioEvent(path="/tmp/whoosh.wav", at=7.68, duration=2.32)],
+                )
+            ]
+        )
+
+        filters = self._filters(self._command(plan))
         assert "enable='between" not in filters

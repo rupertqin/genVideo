@@ -3,8 +3,17 @@ av>=10.0.0
 numpy>=1.20.0
 Pillow>=9.0.0
 PyYAML>=6.0
+httpx>=0.24
+
+[clips]
+sentence-transformers>=3.0
 
 [dev]
 pytest>=7.0
 pytest-cov>=4.0
 imageio-ffmpeg
+
+[ocr]
+
+[ocr:sys_platform == "darwin"]
+pyobjc-framework-Vision>=10.0

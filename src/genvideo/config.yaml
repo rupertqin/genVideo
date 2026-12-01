@@ -26,6 +26,22 @@ backend: frame         # 渲染后端：frame（MoviePy 逐帧，支持视频/�
                        #              | ffmpeg（滤镜链，速度快；切片库 media.type=database 固定用它）
 layout: fullscreen     # 画面布局组件：fullscreen（全屏铺满） | card（背景不铺满+标题） | hero（杂志封面风）
 
+
+# ============ 编排模式（选片与音频共用这一个开关）============
+#   embedding = 向量 + 启发式：选片按「字幕文字 ↔ 切片描述」算相似度；
+#               音频按「文稿段落 ↔ 素材 CLAP 向量」打分
+#               （音频侧需要 semantic-video 的 CLI：audio-embed 现导音频向量、audio-encode 编码段落）
+#   llm       = 模型编排：选片走「策略层拼画面意图 + 每格候选重排」；
+#               音频走「读文稿切节拍、逐段挑素材」
+#               （需要下面 llm 段的接口与密钥）
+mode: llm
+
+# 编排产物（工程文件）：整片编排的唯一载体（YAML，格式见 audio/spec.py）；
+# 当前承载声音轨道（旁白/音乐/环境声/音效/转场），画面由选片决定。
+# 两种模式都写这一份；改完可用 --audio-spec 直接渲染，不再重新编排。
+script: output/script.yaml
+
+
 # ============ 素材输入 ============
 media:
   # 素材目录：图片与视频混放，按文件名排序轮播（也可用 --media 临时指定）
@@ -63,6 +79,16 @@ switch:
 
   # paragraph 模式专用：段落字数 > min_chars 才在该段末尾切（调小 → 切得更勤）
   min_chars: 40          # 只数文字与数字，不含空白和标点
+
+
+# ============ 大模型接口（编排脚本与视频选片共用）============
+llm:
+  base_url: https://api.deepseek.com/     # OpenAI 兼容端点，如 https://api.deepseek.com/v1
+  model: deepseek-chat
+  api_key_env: DEEPSEEK_API_KEY           # 密钥只从环境变量读，不写进这个文件
+  timeout: 120
+  temperature: 0.2
+  retries: 3
 
 
 # ============ 画面布局参数（layout 选哪个就用哪段）============
@@ -115,14 +141,16 @@ subtitle:
   # 名字不一致时在这里写完整路径，例如 assets/audio/017、第14集.srt
   path: null
   font: null             # 字体文件；null = 自动选择系统中文字体
-  size: 40             # 字号（像素）；null = 按视频高度自适应（height x 0.05）
-  size_landscape: 56   # 横屏（HD）字号，横屏字幕更大；null = 沿用 size
+  # 字号单位：0~1 是「占视频高度的比例」，大于 1 当像素（兼容老写法 size: 40）
+  #   0.021 → 竖屏 1080x1920 约 40px；0.052 → 横屏 1080p 约 56px，换分辨率自动等比缩放
+  size: 0.04            # 字号比例；null = 按视频高度自适应（0.05）
+  size_landscape: 0.06  # 横屏字号比例（横屏字幕更大）；null = 沿用 size
 
   bottom: 0.18           # 距底部高度比例（竖屏 / 默认；0.18 = 视频高度的 18%）
   bottom_landscape: 0.06 # 横屏（HD）距底部高度比例，横屏字幕更靠底部
   max_width: 0.9         # 单行最大宽度占视频宽度比例，超出自动折行
   line_spacing: 1.25     # 行距倍数
-  stroke_width: 3        # 文字阴影偏移量（像素）；0 = 无阴影（用柔和阴影替代硬描边）
+  stroke_width: 0.055    # 文字阴影偏移量：0~1 是「字号的比例」，大于 1 当像素；0 = 无阴影
   strip_punct: true      # 去掉逗号/句号：句尾直接删除，句中替换为空格（只影响渲染，不动 srt）
 
   text_color: "#FFFFFF"  # 文字颜色："#RRGGBB" / "#RRGGBBAA" / [r, g, b] / [r, g, b, a]

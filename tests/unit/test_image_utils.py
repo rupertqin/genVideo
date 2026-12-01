@@ -209,18 +209,18 @@ class TestGetAudioPath:
 
     @patch('os.path.exists')
     def test_file_exists_false_cases(self, mock_exists):
-        """测试文件不存在的各种情况"""
+        """测试不同存在组合下的返回值"""
         test_cases = [
-            [],  # 空列表
-            ["audio.wav"],  # 只有 WAV
-            ["audio.mp3"],  # 只有 MP3
-            ["other.mp3", "music.wav"],  # 错误名称
+            ([], None),  # 空列表
+            (["audio.wav"], "audio.wav"),  # 只有 WAV
+            (["audio.mp3"], "audio.mp3"),  # 只有 MP3
+            (["other.mp3", "music.wav"], None),  # 错误名称
         ]
 
-        for case in test_cases:
+        for case, expected in test_cases:
             mock_exists.side_effect = lambda path: path in case
             result = get_audio_path()
-            assert result is None
+            assert result == expected
 
     def test_actual_file_operations(self, temp_dir):
         """测试实际文件操作"""

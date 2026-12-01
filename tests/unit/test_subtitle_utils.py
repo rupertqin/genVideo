@@ -287,6 +287,31 @@ class TestRenderSubtitleFrame:
         large = render_subtitle_frame(text, (640, 360), font_size=40)
         assert (large[..., 3] > 0).sum() > (small[..., 3] > 0).sum()
 
+    def test_ratio_font_size_scales_with_canvas(self):
+        """同一比例在不同分辨率下占画布高度一致（换分辨率不会变小/变大）"""
+        text = "字幕等比缩放"
+
+        def height_ratio(size, ratio):
+            frame = render_subtitle_frame(text, size, font_size=ratio, box_color=(0, 0, 0, 0))
+            rows = np.where((frame[..., 3] > 0).any(axis=1))[0]
+            assert len(rows) > 0
+            return (rows[-1] - rows[0] + 1) / size[1]
+
+        small = height_ratio((640, 360), 0.08)
+        large = height_ratio((1280, 720), 0.08)
+        assert small == pytest.approx(large, rel=0.12)
+
+    def test_pixel_font_size_does_not_scale(self):
+        """老写法（像素）保持像素，不随分辨率放大"""
+        text = "像素字号"
+
+        def glyph_height(size):
+            frame = render_subtitle_frame(text, size, font_size=20, box_color=(0, 0, 0, 0))
+            rows = np.where((frame[..., 3] > 0).any(axis=1))[0]
+            return rows[-1] - rows[0] + 1
+
+        assert glyph_height((640, 360)) == glyph_height((1280, 720))
+
     def test_no_box_color(self):
         """底色 alpha 为 0 时不画底色"""
         frame = render_subtitle_frame("字幕", (640, 360), box_color=(0, 0, 0, 0))
@@ -614,3 +639,37 @@ class TestWrapText:
             assert all(line[0] not in NO_LINE_START for line in lines)
             assert all(line[-1] not in NO_LINE_END for line in lines)
             assert "".join(lines) == text
+
+
+class TestFontScaleUnits:
+    def test_ratio_uses_canvas_height(self):
+        from genvideo.utils.subtitle_utils import resolve_font_size
+
+        assert resolve_font_size(1920, 1080, 0.05) == 54
+        assert resolve_font_size(1080, 1920, 0.021) == 40
+
+    def test_pixel_passthrough(self):
+        from genvideo.utils.subtitle_utils import resolve_font_size
+
+        assert resolve_font_size(1920, 1080, 40) == 40
+        assert resolve_font_size(3840, 2160, 40) == 40
+
+    def test_none_falls_back_to_height_ratio(self):
+        from genvideo.utils.subtitle_utils import resolve_font_size
+
+        assert resolve_font_size(1080, 1920, None) == 96
+        assert resolve_font_size(1920, 1080, None) == 54
+
+    def test_landscape_value_preferred(self):
+        from genvideo.utils.subtitle_utils import resolve_font_size
+
+        assert resolve_font_size(1920, 1080, 0.021, 0.052) == 56
+        assert resolve_font_size(1080, 1920, 0.021, 0.052) == 40
+
+    def test_shadow_offset_units(self):
+        from genvideo.utils.subtitle_utils import resolve_shadow_offset
+
+        assert resolve_shadow_offset(0.055, 56) == 3
+        assert resolve_shadow_offset(3, 56) == 3
+        assert resolve_shadow_offset(0, 56) == 0
+

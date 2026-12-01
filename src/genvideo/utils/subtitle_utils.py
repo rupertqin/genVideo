@@ -302,11 +302,50 @@ def _wrap_text(text: str, font, max_width: float) -> List[str]:
     return lines
 
 
+def resolve_font_size(
+    width: int,
+    height: int,
+    font_size=None,
+    font_size_landscape=None,
+) -> int:
+    """
+    字号（像素）：单位随值大小切换，保证换分辨率时按比例缩放。
+
+    - ``None``  → 按视频高度自适应（高度 5%）
+    - ``<= 1``  → 占视频高度的**比例**（0.021 = 2.1%），推荐写法
+    - ``> 1``   → 直接当**像素**（老配置 ``size: 40`` 仍然有效）
+
+    横屏且给了横屏专属值时优先生效。
+    """
+    value = font_size_landscape if (width > height and font_size_landscape is not None) else font_size
+    if value is None or value == "":
+        return max(16, int(round(height * 0.05)))
+    value = float(value)
+    if value <= 1.0:
+        return max(16, int(round(height * value)))
+    return max(8, int(round(value)))
+
+
+def resolve_shadow_offset(stroke_width, font_size: int) -> int:
+    """
+    阴影偏移（像素）：与字号同单位约定。
+
+    - ``<= 1`` → 字号的比例（0.055 ≈ 56px 字号下的 3px）
+    - ``> 1``  → 直接当像素
+    """
+    value = float(stroke_width or 0)
+    if value <= 0:
+        return 0
+    if value <= 1.0:
+        return max(1, int(round(font_size * value)))
+    return max(1, int(round(value)))
+
+
 def render_subtitle_frame(
     text: str,
     size: Tuple[int, int],
     font_path: Optional[str] = None,
-    font_size: Optional[int] = None,
+    font_size: Optional[float] = None,
     bottom_ratio: float = 0.08,
     max_width_ratio: float = 0.9,
     line_spacing: float = 1.25,
@@ -351,13 +390,8 @@ def render_subtitle_frame(
     if not text:
         return np.asarray(frame, dtype=np.uint8)
 
-    # 横屏时字号更大（若指定了横屏专属字号）
-    if width > height and font_size_landscape is not None:
-        font_size = int(font_size_landscape)
-    elif font_size is None:
-        font_size = max(16, int(round(height * 0.05)))
-    else:
-        font_size = int(font_size)
+    # 字号随画布等比缩放（比例单位），老配置的像素值仍然兼容
+    font_size = resolve_font_size(width, height, font_size, font_size_landscape)
 
     resolved_font = font_path or find_default_font()
     if resolved_font:
@@ -402,7 +436,7 @@ def render_subtitle_frame(
                 fill=box_color,
             )
         # 柔和阴影（替代硬描边）：右下偏移的半透明黑，先画阴影再画主文字
-        offset = max(1, int(stroke_width)) if shadow else 0
+        offset = resolve_shadow_offset(stroke_width, font_size) if shadow else 0
         if offset > 0:
             draw.text((x + offset, y + offset), line, font=font, fill=(0, 0, 0, 150))
         draw.text((x, y), line, font=font, fill=text_color)

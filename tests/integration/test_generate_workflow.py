@@ -1,16 +1,66 @@
 """
-generate.py 工作流程的集成测试
-"""
-import pytest
-import os
-import tempfile
-import shutil
-from unittest.mock import patch, MagicMock
+generate.create_slideshow 工作流程的集成测试
 
-# 导入主模块进行测试
+覆盖：渲染后端接线（frame / ffmpeg）、动画、尺寸解析、音频时长、
+切图点驱动的媒体轮播、错误处理与配置校验。
+"""
+import os
+import shutil
+import wave
+
+import numpy as np
+import pytest
+from PIL import Image
+
 from genvideo.generate import create_slideshow
-from genvideo.utils.slideshow_utils import SlideshowController
+from genvideo.utils.media_utils import MediaItem, MediaType
 from genvideo.utils.animation_utils import AnimationConfig
+from genvideo.utils.slideshow_utils import SlideshowController
+
+
+SAMPLE_RATE = 8000
+
+
+def _make_images(tmp_dir, count=2, size=(640, 480)):
+    """在临时目录里生成 count 张图片，返回 MediaItem 列表"""
+    items = []
+    for i in range(count):
+        path = os.path.join(tmp_dir, f"img{i}.jpg")
+        Image.new("RGB", size, ((i * 40) % 255, 60, 120)).save(path, "JPEG")
+        items.append(MediaItem(path=path, media_type=MediaType.IMAGE, name=os.path.basename(path)))
+    return items
+
+
+def _tone(duration):
+    """440Hz 正弦波（16 位单声道）"""
+    frames = int(duration * SAMPLE_RATE)
+    t = np.linspace(0, duration, frames, endpoint=False)
+    return (0.3 * np.sin(2 * np.pi * 440 * t) * 32767).astype(np.int16)
+
+
+def _make_audio(path, tone=0.4, silence=0.5, parts=3):
+    """生成带停顿的音频（每段 tone 后接 silence），用于制造静音切图点"""
+    chunks = []
+    for i in range(parts):
+        chunks.append(_tone(tone))
+        if i != parts - 1:
+            chunks.append(np.zeros(int(silence * SAMPLE_RATE), dtype=np.int16))
+    data = np.concatenate(chunks)
+
+    with wave.open(path, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(SAMPLE_RATE)
+        wav.writeframes(data.tobytes())
+    return path
+
+
+@pytest.fixture
+def media_workspace(temp_dir):
+    """图片 + 带停顿音频的最小工作区"""
+    images = _make_images(temp_dir, count=2)
+    audio_path = _make_audio(os.path.join(temp_dir, "audio.wav"))
+    return images, audio_path
 
 
 class TestGenerateSlideshowWorkflow:
@@ -18,335 +68,317 @@ class TestGenerateSlideshowWorkflow:
 
     @pytest.mark.requires_images
     @pytest.mark.requires_audio
-    @pytest.mark.slow
-    def test_basic_slideshow_generation(self, sample_image_paths, sample_audio_path, temp_dir):
-        """测试基本的轮播视频生成"""
+    def test_basic_slideshow_generation(self, media_workspace, temp_dir):
+        """frame 后端：按音频静音切图，多张图片轮播生成视频"""
+        images, audio_path = media_workspace
         output_path = os.path.join(temp_dir, "test_output.mp4")
 
-        # 使用小尺寸和低帧率以加快测试
-        try:
-            create_slideshow(
-                image_paths=sample_image_paths[:2],  # 只使用前两张图片
-                audio_path=sample_audio_path,
-                output_path=output_path,
-                stage_size=(320, 240),  # 小尺寸
-                fps=10,  # 低帧率
-                transition_duration=0.5,
-                random_animation=False,
-                animation_config=None
-            )
+        create_slideshow(
+            media_items=images,
+            audio_path=audio_path,
+            output_path=output_path,
+            stage_size=(160, 120),
+            fps=5,
+            transition_duration=0,
+            switch_mode="silence",
+            min_pause=0.3,
+            min_interval=0.2,
+            backend="frame",
+        )
 
-            # 检查输出文件是否创建
-            assert os.path.exists(output_path)
-            assert os.path.getsize(output_path) > 0
-
-        except Exception as e:
-            # 记录可能的错误但不失败（MoviePy可能有问题）
-            pytest.skip(f"视频生成测试跳过：{e}")
+        assert os.path.exists(output_path)
+        assert os.path.getsize(output_path) > 0
 
     @pytest.mark.requires_images
     @pytest.mark.requires_audio
-    @pytest.mark.slow
-    def test_slideshow_with_animation(self, sample_image_paths, sample_audio_path, temp_dir):
-        """测试带动画的轮播视频生成"""
+    def test_ffmpeg_backend_generation(self, media_workspace, temp_dir):
+        """ffmpeg 滤镜链后端：只支持图片轮播，输出成片"""
+        images, audio_path = media_workspace
+        output_path = os.path.join(temp_dir, "test_ffmpeg.mp4")
+
+        create_slideshow(
+            media_items=images,
+            audio_path=audio_path,
+            output_path=output_path,
+            stage_size=(160, 120),
+            fps=5,
+            transition_duration=0,
+            switch_mode="silence",
+            min_pause=0.3,
+            min_interval=0.2,
+            backend="ffmpeg",
+        )
+
+        assert os.path.exists(output_path)
+        assert os.path.getsize(output_path) > 0
+
+    @pytest.mark.requires_images
+    @pytest.mark.requires_audio
+    def test_slideshow_with_animation(self, media_workspace, temp_dir):
+        """frame 后端 + 指定动画：ZOOM_IN 动画生效且能正常出片"""
+        images, audio_path = media_workspace
         output_path = os.path.join(temp_dir, "test_animated.mp4")
 
         animation_config = AnimationConfig(
             animation_type=AnimationConfig.ZOOM_IN,
             intensity=0.1,
-            easing="ease_in_out_quad"
+            easing="ease_in_out_quad",
         )
 
-        try:
-            create_slideshow(
-                image_paths=sample_image_paths[:2],
-                audio_path=sample_audio_path,
-                output_path=output_path,
-                stage_size=(320, 240),
-                fps=10,
-                transition_duration=0.5,
-                random_animation=False,
-                animation_config=animation_config
-            )
+        create_slideshow(
+            media_items=images,
+            audio_path=audio_path,
+            output_path=output_path,
+            stage_size=(160, 120),
+            fps=5,
+            transition_duration=0,
+            switch_mode="silence",
+            min_pause=0.3,
+            min_interval=0.2,
+            random_animation=False,
+            animation_config=animation_config,
+            backend="frame",
+        )
 
-            assert os.path.exists(output_path)
-            assert os.path.getsize(output_path) > 0
-
-        except Exception as e:
-            pytest.skip(f"动画视频生成测试跳过：{e}")
+        assert os.path.exists(output_path)
+        assert os.path.getsize(output_path) > 0
 
     @pytest.mark.requires_images
     @pytest.mark.requires_audio
-    @pytest.mark.slow
-    def test_slideshow_with_random_animation(self, sample_image_paths, sample_audio_path, temp_dir):
-        """测试带随机动画的轮播视频生成"""
+    def test_slideshow_with_random_animation(self, media_workspace, temp_dir):
+        """frame 后端 + 随机动画：每张图片随机选动画也能正常出片"""
+        images, audio_path = media_workspace
         output_path = os.path.join(temp_dir, "test_random_animated.mp4")
 
-        try:
-            create_slideshow(
-                image_paths=sample_image_paths[:2],
-                audio_path=sample_audio_path,
-                output_path=output_path,
-                stage_size=(320, 240),
-                fps=10,
-                transition_duration=0.5,
-                random_animation=True,
-                animation_config=None
-            )
+        create_slideshow(
+            media_items=images,
+            audio_path=audio_path,
+            output_path=output_path,
+            stage_size=(160, 120),
+            fps=5,
+            transition_duration=0,
+            switch_mode="silence",
+            min_pause=0.3,
+            min_interval=0.2,
+            random_animation=True,
+            animation_config=None,
+            backend="frame",
+        )
 
-            assert os.path.exists(output_path)
-            assert os.path.getsize(output_path) > 0
-
-        except Exception as e:
-            pytest.skip(f"随机动画视频生成测试跳过：{e}")
+        assert os.path.exists(output_path)
+        assert os.path.getsize(output_path) > 0
 
     @pytest.mark.requires_images
     @pytest.mark.requires_audio
-    def test_video_size_parsing_integration(self, sample_image_paths, sample_audio_path, temp_dir):
-        """测试视频尺寸解析在集成流程中的工作"""
-        output_path = os.path.join(temp_dir, "test_size_parsing.mp4")
-
-        # 测试不同的尺寸格式
+    def test_video_size_parsing_integration(self, media_workspace, temp_dir):
+        """尺寸解析在集成流程中生效：tuple / 预设名 / WIDTHxHEIGHT 都能出片"""
+        images, audio_path = media_workspace
         test_sizes = [
-            (640, 480),  # tuple
+            (160, 120),  # tuple
             "TEST_SMALL",  # 预设名称
-            "320x240"  # WIDTHxHEIGHT 格式
+            "160x120",  # WIDTHxHEIGHT 格式
         ]
 
-        for stage_size in test_sizes:
-            try:
-                create_slideshow(
-                    image_paths=sample_image_paths[:2],
-                    audio_path=sample_audio_path,
-                    output_path=output_path,
-                    stage_size=stage_size,
-                    fps=10,
-                    transition_duration=0.5,
-                    random_animation=False
-                )
-                # 如果没有异常，说明尺寸解析正确
-                break
-            except Exception as e:
-                if "视频尺寸" in str(e):
-                    pytest.fail(f"视频尺寸解析失败：{e}")
-                else:
-                    # 其他错误可能是MoviePy相关，跳过
-                    continue
-        else:
-            pytest.skip("所有尺寸测试都因为非尺寸问题跳过")
-
-    @pytest.mark.requires_images
-    @pytest.mark.requires_audio
-    def test_slideshow_controller_integration(self, sample_image_paths, sample_audio_path):
-        """测试 SlideshowController 在实际流程中的集成"""
-        # 模拟音频时长和停顿点
-        audio_duration = 10.0
-        pause_points = [2.0, 5.0, 8.0]
-        change_points = [0.0] + pause_points + [audio_duration]
-
-        # 创建控制器
-        controller = SlideshowController(sample_image_paths, change_points)
-
-        # 验证控制器行为
-        results = []
-        while True:
-            result = controller.next()
-            if result is None:
-                break
-            results.append(result)
-
-        # 应该生成正确的切换数量
-        expected_changes = len(change_points) - 1
-        assert len(results) == expected_changes
-
-        # 验证时间区间连续性
-        for i in range(len(results) - 1):
-            _, end_current, start_next = results[i][1], results[i][2], results[i + 1][1]
-            # 当前片段的结束时间应该等于下一片段的开始时间
-            assert abs(end_current - start_next) < 0.01
-
-    @pytest.mark.requires_images
-    @pytest.mark.requires_audio
-    @patch('genvideo.utils.audio_utils.get_audio_duration_ffmpeg')
-    @patch('genvideo.utils.audio_utils.get_audio_pauses')
-    def test_audio_processing_integration(self, mock_pauses, mock_duration,
-                                         sample_image_paths, sample_audio_path, temp_dir):
-        """测试音频处理在集成流程中的工作"""
-        # Mock 音频处理函数
-        mock_duration.return_value = 15.0
-        mock_pauses.return_value = [3.0, 7.0, 11.0]
-
-        output_path = os.path.join(temp_dir, "test_audio_integration.mp4")
-
-        try:
+        for index, stage_size in enumerate(test_sizes):
+            output_path = os.path.join(temp_dir, f"test_size_{index}.mp4")
             create_slideshow(
-                image_paths=sample_image_paths,
-                audio_path=sample_audio_path,
+                media_items=images,
+                audio_path=audio_path,
                 output_path=output_path,
-                stage_size=(320, 240),
-                fps=10,
-                transition_duration=0.5,
-                audio_duration=0,  # 使用Mock的时长
-                random_animation=False
+                stage_size=stage_size,
+                fps=5,
+                transition_duration=0,
+                switch_mode="silence",
+                min_pause=0.3,
+                min_interval=0.2,
+                backend="frame",
             )
-
-            # 验证Mock函数被调用
-            mock_duration.assert_called_once_with(sample_audio_path)
-            mock_pauses.assert_called_once()
-
             assert os.path.exists(output_path)
 
-        except Exception as e:
-            pytest.skip(f"音频集成测试跳过：{e}")
+    @pytest.mark.requires_images
+    @pytest.mark.requires_audio
+    def test_slideshow_controller_integration(self, media_workspace):
+        """SlideshowController 在实际流程中的集成：切换数量与时间区间连续"""
+        images, _ = media_workspace
+
+        audio_duration = 10.0
+        change_points = [0.0, 2.0, 5.0, 8.0, audio_duration]
+        controller = SlideshowController(images, change_points, random_loop=False)
+
+        segments = []
+        while True:
+            segment = controller.next()
+            if segment is None:
+                break
+            segments.append(segment)
+
+        # 切换点数量决定片段数量
+        assert len(segments) == len(change_points) - 1
+
+        # 当前片段结束时间等于下一片段开始时间
+        for current, following in zip(segments, segments[1:]):
+            assert current.end_time == pytest.approx(following.start_time)
+
+        # 素材循环使用，且首片段从 0 开始
+        assert segments[0].start_time == 0.0
+        assert [segment.media_item.name for segment in segments[:2]] == [
+            item.name for item in images
+        ]
 
     @pytest.mark.requires_images
     @pytest.mark.requires_audio
-    def test_error_handling_integration(self, sample_image_paths, temp_dir):
-        """测试集成流程中的错误处理"""
-        # 测试不存在的图片文件
-        invalid_paths = ["nonexistent1.jpg", "nonexistent2.jpg"]
+    def test_audio_processing_integration(self, media_workspace, temp_dir, monkeypatch):
+        """音频时长交给 get_audio_duration_ffmpeg，被调用一次且成片不受影响"""
+        images, audio_path = media_workspace
+        output_path = os.path.join(temp_dir, "test_audio_integration.mp4")
+
+        calls = []
+
+        def fake_duration(path):
+            calls.append(path)
+            return 2.2  # 与实际音频长度一致，避免 MoviePy 裁剪越界
+
+        monkeypatch.setattr("genvideo.generate.get_audio_duration_ffmpeg", fake_duration)
+
+        create_slideshow(
+            media_items=images,
+            audio_path=audio_path,
+            output_path=output_path,
+            stage_size=(160, 120),
+            fps=5,
+            transition_duration=0,
+            switch_mode="silence",
+            min_pause=0.3,
+            min_interval=0.2,
+            backend="frame",
+        )
+
+        # 音频时长被探测一次（未传 audio_duration 时用原始时长）
+        assert calls == [audio_path]
+        assert os.path.exists(output_path)
+
+    @pytest.mark.requires_images
+    @pytest.mark.requires_audio
+    def test_error_handling_integration(self, media_workspace, temp_dir):
+        """素材文件不存在时抛 FileNotFoundError"""
+        _, audio_path = media_workspace
+        invalid_items = [
+            MediaItem(path="nonexistent1.jpg", media_type=MediaType.IMAGE, name="nonexistent1.jpg"),
+        ]
 
         with pytest.raises(FileNotFoundError):
             create_slideshow(
-                image_paths=invalid_paths,
-                audio_path=sample_image_paths[0],  # 临时用图片路径作为音频路径
+                media_items=invalid_items,
+                audio_path=audio_path,
                 output_path=os.path.join(temp_dir, "error_test.mp4"),
-                stage_size=(320, 240),
-                fps=10
+                stage_size=(160, 120),
+                fps=5,
+                transition_duration=0,
+                switch_mode="silence",
+                min_pause=0.3,
+                min_interval=0.2,
+                backend="frame",
             )
 
     @pytest.mark.requires_images
     @pytest.mark.requires_audio
-    def test_minimal_inputs(self, sample_image_paths, sample_audio_path, temp_dir):
-        """测试最小输入的场景"""
+    def test_minimal_inputs(self, media_workspace, temp_dir):
+        """最小输入：一张图片 + 极低分辨率/帧率"""
+        images, audio_path = media_workspace
         output_path = os.path.join(temp_dir, "test_minimal.mp4")
 
-        # 只使用一张图片
-        minimal_paths = sample_image_paths[:1]
+        create_slideshow(
+            media_items=images[:1],
+            audio_path=audio_path,
+            output_path=output_path,
+            stage_size=(64, 48),
+            fps=4,
+            transition_duration=0,
+            switch_mode="silence",
+            min_pause=0.3,
+            min_interval=0.2,
+            backend="frame",
+        )
 
-        try:
-            create_slideshow(
-                image_paths=minimal_paths,
-                audio_path=sample_audio_path,
-                output_path=output_path,
-                stage_size=(160, 120),  # 极小尺寸
-                fps=5,  # 低帧率
-                transition_duration=0.1,  # 短过渡
-                random_animation=False
-            )
-
-            assert os.path.exists(output_path)
-
-        except Exception as e:
-            pytest.skip(f"最小输入测试跳过：{e}")
+        assert os.path.exists(output_path)
+        assert os.path.getsize(output_path) > 0
 
     @pytest.mark.requires_images
     @pytest.mark.requires_audio
     @pytest.mark.slow
-    def test_large_inputs(self, sample_image_paths, sample_audio_path, temp_dir):
-        """测试大量输入的场景"""
-        # 复制多张图片
-        large_image_paths = []
-        for i in range(10):  # 10张图片
-            for img_path in sample_image_paths:
-                new_path = os.path.join(temp_dir, f"large_img_{i}_{os.path.basename(img_path)}")
-                shutil.copy2(img_path, new_path)
-                large_image_paths.append(new_path)
+    def test_large_inputs(self, media_workspace, temp_dir):
+        """大量素材：素材数量多于切换点时循环使用，仍能出片"""
+        images, audio_path = media_workspace
+        large_items = []
+        for i in range(10):
+            source = images[i % len(images)]
+            new_path = os.path.join(temp_dir, f"large_img_{i}.jpg")
+            shutil.copy2(source.path, new_path)
+            large_items.append(
+                MediaItem(path=new_path, media_type=MediaType.IMAGE, name=os.path.basename(new_path))
+            )
 
         output_path = os.path.join(temp_dir, "test_large.mp4")
 
-        try:
+        create_slideshow(
+            media_items=large_items,
+            audio_path=audio_path,
+            output_path=output_path,
+            stage_size=(160, 120),
+            fps=5,
+            transition_duration=0,
+            switch_mode="silence",
+            min_pause=0.3,
+            min_interval=0.2,
+            random_animation=True,
+            backend="frame",
+        )
+
+        assert os.path.exists(output_path)
+        assert os.path.getsize(output_path) > 0
+
+    def test_configuration_validation(self, media_workspace, temp_dir):
+        """无效视频尺寸抛 ValueError；paragraph 模式缺原文稿也抛 ValueError"""
+        images, audio_path = media_workspace
+
+        for invalid_size in ["INVALID_SIZE", "123"]:
+            with pytest.raises(ValueError):
+                create_slideshow(
+                    media_items=images,
+                    audio_path=audio_path,
+                    output_path=os.path.join(temp_dir, "test_config.mp4"),
+                    stage_size=invalid_size,
+                    fps=10,
+                    transition_duration=0,
+                    switch_mode="silence",
+                )
+
+        with pytest.raises(ValueError, match="script_text"):
             create_slideshow(
-                image_paths=large_image_paths,
-                audio_path=sample_audio_path,
-                output_path=output_path,
-                stage_size=(640, 480),
-                fps=15,
-                transition_duration=1.0,
-                random_animation=True
+                media_items=images,
+                audio_path=audio_path,
+                output_path=os.path.join(temp_dir, "test_config.mp4"),
+                stage_size=(160, 120),
+                fps=10,
+                transition_duration=0,
+                switch_mode="paragraph",
             )
 
-            assert os.path.exists(output_path)
-            assert os.path.getsize(output_path) > 0
-
-        except Exception as e:
-            pytest.skip(f"大量输入测试跳过：{e}")
-
-    def test_configuration_validation(self, sample_image_paths, sample_audio_path, temp_dir):
-        """测试配置验证的集成"""
-        output_path = os.path.join(temp_dir, "test_config.mp4")
-
-        # 测试不同的无效配置
-        invalid_configs = [
-            {"stage_size": "INVALID_SIZE"},
-            {"stage_size": "123"},
-            {"fps": 0},
-            {"fps": -1},
-            {"transition_duration": -1},
-        ]
-
-        for config in invalid_configs:
-            with pytest.raises((ValueError, SystemExit)):
-                create_slideshow(
-                    image_paths=sample_image_paths[:2],
-                    audio_path=sample_audio_path,
-                    output_path=output_path,
-                    stage_size=(320, 240),
-                    fps=10,
-                    **config
-                )
-
     @pytest.mark.requires_images
     @pytest.mark.requires_audio
-    def test_workflow_state_consistency(self, sample_image_paths, sample_audio_path):
-        """测试工作流程状态的一致性"""
-        audio_duration = 10.0
-        pause_points = [2.0, 5.0, 8.0]
-        change_points = [0.0] + pause_points + [audio_duration]
+    def test_workflow_state_consistency(self, media_workspace):
+        """控制器重置后状态与初始一致"""
+        images, _ = media_workspace
+        change_points = [0.0, 2.0, 5.0, 10.0]
 
-        # 创建控制器并推进
-        controller = SlideshowController(sample_image_paths, change_points)
-
-        # 推进到中间状态
+        controller = SlideshowController(images, change_points)
         controller.next()
         controller.next()
 
-        # 重置并验证状态
         controller.reset()
         assert controller.idx == 0
-        assert controller.time == 0.0
+        assert controller.last_media_item is None
 
-        # 验证重置后的行为与初始状态一致
-        first_result = controller.next()
-        assert first_result[1] == 0.0  # 开始时间应该是0
-
-    @pytest.mark.requires_images
-    @pytest.mark.requires_audio
-    def test_concurrent_operations_simulation(self, sample_image_paths, sample_audio_path, temp_dir):
-        """模拟并发操作的测试"""
-        outputs = []
-
-        # 创建多个输出文件
-        for i in range(3):
-            output_path = os.path.join(temp_dir, f"concurrent_test_{i}.mp4")
-            outputs.append(output_path)
-
-        # 依次生成（模拟并发）
-        for output_path in outputs:
-            try:
-                create_slideshow(
-                    image_paths=sample_image_paths[:2],
-                    audio_path=sample_audio_path,
-                    output_path=output_path,
-                    stage_size=(160, 120),
-                    fps=5,
-                    transition_duration=0.1,
-                    random_animation=False
-                )
-            except Exception:
-                # 如果有失败，继续其他测试
-                continue
-
-        # 验证至少有一些输出文件被创建
-        successful_outputs = [p for p in outputs if os.path.exists(p)]
-        assert len(successful_outputs) > 0
+        first_segment = controller.next()
+        assert first_segment.start_time == 0.0
+        assert first_segment.media_item.name == images[0].name

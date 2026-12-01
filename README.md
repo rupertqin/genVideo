@@ -106,6 +106,23 @@ python -m genvideo --no-animation
 python -m genvideo --list-sizes
 ```
 
+### 4. 编排与渲染分两步（可选）
+
+编排本身是渲染流程里的一步。想先审工程文件、改完再出片，就拆成两步：
+
+```bash
+# 第一步：只编排，写出工程文件（不选片、不渲染；llm 模式只花一次模型调用）
+python -m genvideo --script-only
+
+# 手改 output/script.yaml（增删轨道、调增益、换素材、改起止）后
+
+# 第二步：按这份工程渲染，不再重新编排
+python -m genvideo --audio-spec output/script.yaml
+```
+
+`--script-only` 是「生产工程文件」，`--audio-spec` 是「消费工程文件」，两者互斥；`--script-only`
+也不与 `--preview` 同用（那个会先跑完选片）。
+
 ## 📖 详细使用说明
 
 ### 基本用法
@@ -243,10 +260,16 @@ python -m genvideo --subtitles ./speech.srt
 python -m genvideo --no-subtitles
 
 # 调整字幕样式
-python -m genvideo --subtitle-size 40          # 字号（像素，默认按视频高度自适应）
+python -m genvideo --subtitle-size 0.052       # 字号：占视频高度的比例（推荐）；写 40 则按像素
 python -m genvideo --subtitle-bottom 0.1       # 距底部比例（默认 0.08）
 python -m genvideo --subtitle-font /path/to/font.ttf   # 指定字体（默认自动选系统中文字体）
 ```
+
+**字号单位**：`0~1` 是「占视频高度的比例」，`>1` 是像素。配置里默认 `size: 0.021`（竖屏
+1080x1920 约 40px）、`size_landscape: 0.052`（横屏 1080p 约 56px），所以换 `size`
+（720P → 1080P → 4K、横竖屏切换）时字幕会等比缩放，不会变小或变大。阴影
+`stroke_width` 同理：`0~1` 是字号的比例（默认 `0.055` ≈ 3px），`>1` 是像素。
+旧配置里的 `size: 40` / `stroke_width: 3` 仍按像素生效，不会被误解。
 
 实现说明：
 
@@ -444,6 +467,8 @@ def test_generate_video_workflow():
 项目根目录的 `config.yaml` 保存各项默认值，**优先级：命令行参数 > config.yaml > 代码内置默认值**。
 
 ```yaml
+mode: llm                # 编排模式（选片 + 音频共用）：llm（模型编排）| embedding（向量 + 启发式）
+script: output/script.yaml  # 编排产物（当前承载声音轨道），--audio-spec 直接消费它
 size: HD_720P            # 尺寸预设或 "1280x720"
 fps: 24                  # 帧率（总帧数 = 时长 x fps，直接影响耗时）
 duration: null           # 输出时长；null = 用完整音频（写法见下）
@@ -542,10 +567,42 @@ python -m genvideo
 - **直接查库**：`src` 以只读方式连接 semantic-video 的 SQLite（`media.database.db`），不导出清单。
   读的是 `assets` + `units` 两表：`assets.kind='video'` 的单元当切片，`assets.kind='audio'` 的单元当音频素材；
   库里没有可用数据（源文件缺失、描述为空/四个字段全为「无」、时间无效）时会打印汇总并跳过，需要对方修数据。
-- **音频层**：库里有 `kind='audio'` 素材时自动铺一层——BGM 取最长的那条当主调，循环铺满全片、首尾淡入淡出，
-  按 `units.loudness_db` 归一后与旁白混音；音效取「whoosh / swish / transition」类里最短的一条，
-  **结束在每个切换点上**（提前 `duration` 起播）。旁白 + 音效混成 key 送 `sidechaincompress` 闪避 BGM，
-  音效出现时 BGM 会被再压一档。音量/闪避参数是 `src/genvideo/utils/audio_mix.py` 顶部的常量。
+- **音频层**：库里有 `kind='audio'` 素材时自动铺多轨，编排方式跟配置顶层的 `mode` 走（选片与音频共用一个开关）：
+  `llm`（默认）读文稿切节拍交给模型挑素材；`embedding` 按原文稿段落与素材的 CLAP 向量打分挑素材
+  （需要 `semantic-video` CLI：`audio-embed` 现导音频向量、`audio-encode` 编码段落文本，本项目不装 CLAP）。
+  **送 `audio-encode` 的文本必须是英文**：CLAP 的文本塔只在英文语料上训练，中文直接编码会明显退化。
+  实测「雨夜，主角推开门，雷声滚过」top1 命中 `nokia-resurrection`（0.45，完全不相干），
+  换成 `rainy night, thunder and wind` 才正确命中 `mixkit-light-rain-loop`（0.49）；
+  「紧张的悬疑氛围」top1 是键盘敲击声，`tense suspenseful atmosphere, strings approaching`
+  才命中 `dark-horror-buildup-stinger`。当前 `mode: embedding` 仍直接把中文段落送去编码（效果会退化），
+  改造方向是先把段落译成英文再送。这也说明不能用通用文本 embedding 替代：它中文更好，但和音频不在同一空间。
+  契约细节见 `semantic-video/docs/adr/0004-clap-embedding-contract.md`。
+  **待修（未完成）**：`embedding` 模式的文本入口仍是中文原文（`audio/runtime.py` 的 `beat["text"]`），
+  尚未加「先译英文再 `audio-encode`」这一步；在修好之前，`embedding` 的选材质量会低于 `llm`。
+  两种模式都把结果写成工程文件 `output/script.yaml`，可手改后用 `--audio-spec` 直接渲染。
+  **成片时长 = 旁白时长 + 留白**：编排会在段落之间插「人声停、某一路声音独占」的留白（3~12 秒），
+  旁白被切成多段后整体后推，留白区间自成画面格——所以成片一定比原音频长。
+  `llm` 由模型判断插在哪、留多久、谁独占（音乐铺底 / 环境声 / 音效 / 静音）；
+  `embedding` 没有模型判断，按时间均匀插（约每 120s 一处 5s），压在环境声场景上就让环境声独占、其余让音乐铺底。
+  **留白只落在段落边界**：旁白是一条连续录音，切在句子中间会听出「话被掐断」。
+  `apply_holds` 会把插入点往前吸到最近的段落起点（容差 2s），偏太远的那一处直接不留白并告警。
+  字幕同理：SRT 的时间码有 ±0.5s 的抖动，某条字幕可能压住段落边界。`shift_cues` 一律把这条字幕
+  截到留白起点——留白期间不显示任何字幕，绝不会把留白时长算进显示时间（原来会把字幕拉长 4~6 秒）。
+  转场音效**只用中性风声**（名字带 `whoosh / air / sweep / swish` 的转场素材，鼓点、riser、喜剧音效一律排除），
+  池里没有中性素材就不挂；挂载位置**结束在岔口上**（提前 `duration` 起播）。
+  `llm` 模式只在模型标了 `transition: true` 的节拍末尾挂（全片 3~8 处），`embedding` 模式在每个画面切点挂。
+  **电平按素材响度归一，不信模型给的绝对值**：`gain_db = 目标 - 素材 loudness_db`
+  （音乐 -28 / 环境声 -24 / 音效 -20 / 转场 -22，旁白母带实测约 -14.7），模型给的 dB 只当 ±3dB 微调——
+  否则同一部片里音乐自身能差 11dB，首段会明显吵。
+  **混音优先级：旁白 > 环境声 > 音乐 > 音效 / 转场**，两条链路分开处理：
+  - 音乐 / 环境声：旁白 + 音效混成 key 送 `sidechaincompress` 实时闪避；
+  - 音效 / 转场：**不走压缩器**。编译期（`audio/compile.py`）算每条音效与旁白实际发声区间的交集，
+    只在重叠的那几秒降 6dB，前后各留 0.15s / 0.08s 的过渡，不重叠的部分保持原音量。
+    压缩器的 attack/release 会把 2 秒 whoosh 的音头一起压掉，所以按时间轴静态控制更可控、也能手改。
+    重叠短于 0.15s 不处理。参数见 `audio_mix.py` 的 `SFX_DUCK_*`。
+  音量与闪避参数是 `src/genvideo/utils/audio_mix.py` 顶部的常量，各轨目标电平是 `audio/script.py` 的 `TARGET_LOUDNESS`。
+  **选材依据写进工程文件**：每条 clip 可带 `selection`（`method: llm|clap|rule`、`reason`、
+  `score`、`model`），只用于追溯、不参与渲染；旧工程没有这个字段照常渲染。
   音效由标签（`背景音乐 / 音效 / 环境音`）判用途，没有 CLAP 标签时按所在目录（`Audio/bgm`、`Audio/effect`）兜底。
 - **固定走 `ffmpeg` 滤镜链**：切片路径不再逐帧合成，`backend` 参数被忽略（传 `frame` 只会打印提示），
   成片一次性编码，字幕由 libass 整轨烧录。

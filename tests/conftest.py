@@ -5,9 +5,9 @@ Pytest 配置文件
 import pytest
 import os
 import tempfile
+import wave
 import numpy as np
 from PIL import Image
-import av
 import sys
 
 # 把 src/ 目录加入 Python 路径，让测试能 import genvideo（src 布局，无需先 pip install）
@@ -36,28 +36,19 @@ def temp_audio_file():
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_file:
             # 创建简单的正弦波音频
             frames = int(duration * sample_rate)
-            t = np.linspace(0, duration, frames)
+            t = np.linspace(0, duration, frames, endpoint=False)
             frequency = 440  # A4音符
             audio_data = 0.3 * np.sin(2 * np.pi * frequency * t)
 
             # 转换为16位整数
             audio_data_int = (audio_data * 32767).astype(np.int16)
 
-            # 使用 PyAV 写入音频文件
-            with av.open(tmp_file.name, mode="w") as container:
-                stream = container.add_stream("pcm_s16le", rate=sample_rate)
-                stream.channels = 1
-
-                # 创建音频帧
-                frame = av.AudioFrame(
-                    samples=frames,
-                    layout="mono",
-                    format="s16le",
-                    sample_rate=sample_rate
-                )
-                frame.planes[0].to_ndarray()[:] = audio_data_int
-
-                container.mux(stream, frame)
+            # 用标准库 wave 写入 PCM WAV（PyAV 17 的 AudioCodecContext 不允许改 channels）
+            with wave.open(tmp_file.name, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(sample_rate)
+                wav.writeframes(audio_data_int.tobytes())
 
             return tmp_file.name
 

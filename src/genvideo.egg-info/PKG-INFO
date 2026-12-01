@@ -19,10 +19,15 @@ Requires-Dist: av>=10.0.0
 Requires-Dist: numpy>=1.20.0
 Requires-Dist: Pillow>=9.0.0
 Requires-Dist: PyYAML>=6.0
+Requires-Dist: httpx>=0.24
 Provides-Extra: dev
 Requires-Dist: pytest>=7.0; extra == "dev"
 Requires-Dist: pytest-cov>=4.0; extra == "dev"
 Requires-Dist: imageio-ffmpeg; extra == "dev"
+Provides-Extra: clips
+Requires-Dist: sentence-transformers>=3.0; extra == "clips"
+Provides-Extra: ocr
+Requires-Dist: pyobjc-framework-Vision>=10.0; sys_platform == "darwin" and extra == "ocr"
 
 # genVideo - 智能图片轮播视频生成器
 
@@ -35,14 +40,14 @@ genVideo 是一个基于 MoviePy 和 PyAV 的智能图片/视频混合轮播视�
 
 ## ✨ 主要功能
 
-- 🎬 **智能轮播**: 自动检测音频停顿点，智能分配媒体展示时间
+- 🎬 **智能轮播**: 按原文稿段落末尾切图（段落字数超过阈值才切），自动分配媒体展示时间
 - 🖼️ **视频支持**: 支持图片和视频混合轮播，视频自动循环播放
-- 💬 **字幕烧录**: 基于 PyAV 解析 SRT 字幕并叠加到画面（硬字幕）
+- 💬 **字幕烧录**: 基于 PyAV 解析 SRT 字幕并叠加到画面（硬字幕）；ffmpeg 后端用 libass 整轨烧录
 - 🎵 **音频同步**: 完美匹配视频与音频时长，确保音画同步
 - 🎨 **动画效果**: 支持缩放、平移等多种动画效果，可随机或固定配置
 - 🔄 **过渡效果**: 内置淡入淡出过渡，营造流畅的视觉体验
 - 📱 **多尺寸支持**: 支持横屏、竖屏、方形等多种视频尺寸预设
-- ⚡ **高性能**: 使用 PyAV 进行音频分析，避免频繁调用 ffmpeg 命令行
+- ⚡ **高性能**: 静音检测交给 ffmpeg 的 `silencedetect`（一次解码），切片背景整片只编码一次
 - 🎯 **智能适配**: 自动循环使用媒体以覆盖所有音频段落
 
 ## 📋 系统要求
@@ -62,9 +67,6 @@ cd genVideo
 
 # 以可编辑模式安装（同时装好依赖，并注册 `genvideo` 命令）
 pip install -e .
-
-# 或者只装依赖、不安装包（旧方式）
-pip install -r requirements.txt
 ```
 
 ### 2. 准备素材
@@ -93,30 +95,31 @@ subtitle:
   path: assets/audio/017、第14节：资产配置的真正含义.srt
 ```
 
-需要图片和视频混排时，在 `config.yaml` 里加一个视频目录：
-
-```yaml
-media:
-  videos: assets/videos
-```
+**图片与视频混排**：放在同一个目录即可（`config.yaml` 的 `media.dir`，默认 `assets/images`），
+程序按扩展名区分图片与视频，再按文件名排序依次轮播。一个项目只用一个素材目录，
+想换目录改 `media.dir`，或用 `--media` 临时指定。
 
 兼容旧目录：默认的 `assets/images`、`assets/audio` 不存在时，会依次回退到
 `media/`、`images/`（图片）和项目根目录（音频），并打印提示告诉你用了哪个、怎么迁移。
 
-#### 从 CosyVoice 同步音频
+#### 从 CosyVoice 同步音频 / 字幕 / 原文稿
 
-若音频由 CosyVoice 生成，可用脚本一键拷贝到 `assets/audio/`（源目录读取 `.env` 的 `COSYVOICE_OUTPUT`）：
+`src/` 只读取项目内 `assets/` 下的素材，项目外的东西一律由 `scripts/` 拷进来。
+若音频由 CosyVoice 生成，先跑同步脚本（源配置读取 `.env` 的 `COSYVOICE_CONFIG`，
+默认 `/Volumes/T9/code/CosyVoice/gen_config.yaml`）：
 
 ```bash
 # 按 .env 配置同步
 sh scripts/cp-audio.sh
 
-# 或临时指定源目录
-COSYVOICE_OUTPUT=/path/to/output sh scripts/cp-audio.sh
+# 或临时指定 CosyVoice 配置
+COSYVOICE_CONFIG=/path/to/gen_config.yaml sh scripts/cp-audio.sh
 ```
 
-脚本会先校验 `audio.wav` 存在再拷贝（避免半套资源），并顺带同步 `audio.srt`（若存在，
-字幕会被自动识别，无需额外配置）。
+脚本从 `gen_config.yaml` 读取 `out`（音频）、`srt`（字幕）、`text_file`（原文稿），
+按配置文件所在目录解析相对路径，分别同步为 `assets/audio/audio.<源格式>`、`audio.srt`、
+`audio.txt`；缺少 `srt` / `text_file` 时只提示跳过，不影响音频同步。
+把 `config.yaml` 的 `media.audio` 指向同步过来的音频即可（默认 `assets/audio/audio.m4a`）。
 
 ### 3. 生成视频
 
@@ -140,8 +143,10 @@ python -m genvideo --list-sizes
 
 #### 1. 准备素材
 
-将图片放入 `assets/images/`，音频放入 `assets/audio/`（命名为 `audio.wav` 或 `audio.mp3`），
-两个目录都可以在 `config.yaml` 的 `media` 区块里修改。
+将图片放入 `assets/images/`，两个目录都可以在 `config.yaml` 的 `media` 区块里修改。
+
+音频、字幕、原文稿都放在 `assets/audio/`，按同名配对（`audio.m4a` → `audio.srt` / `audio.txt`），
+用 `scripts/cp-audio.sh` 从 CosyVoice 同步过来。`src/` 不读取项目外的任何文件。
 
 支持的媒体格式：
 
@@ -171,8 +176,11 @@ python -m genvideo
 程序会自动：
 
 - 扫描 `images/` 目录中的图片
-- 查找音频文件（优先 `audio.wav`，其次 `audio.mp3`）
-- 分析音频时长和停顿点
+- 按 `media.audio` 读音频，并按同名配对读取字幕（`.srt`）与原文稿（`.txt`）
+- 按 `switch.mode` 决定切图时机：
+  - `paragraph`（默认）：切分原文稿段落，把每段末尾（段落字数 > `switch.min_chars`）对应到音频时间点
+  - `silence`：检测音频静音段，在停顿处切图
+- 两种模式共用 `min_pause`（停顿时长下限）、`noise_threshold`（判静音阈值）、`min_interval`（相邻切换点最小间隔）
 - 生成轮播视频 `generated.mp4`
 
 ### 高级配置
@@ -227,13 +235,7 @@ python -m genvideo --duration 90              # 90 秒
 python -m genvideo --duration 90s             # 带单位：90s / 3m / 1.5h
 python -m genvideo --duration 00:01:30.250    # 精确到毫秒
 
-# 指定图片目录
-python -m genvideo --images ./my_images
-
-# 指定视频目录（与图片一起轮播）
-python -m genvideo --videos ./my_videos
-
-# 图片和视频放在同一个目录（设置后忽略上面两项）
+# 指定素材目录（图片与视频混放）
 python -m genvideo --media ./my_media
 
 # 指定音频：文件或目录皆可
@@ -246,10 +248,7 @@ python -m genvideo --audio ./my_audio_dir
 项目支持图片和视频混合轮播：
 
 ```bash
-# 图片 + 视频目录（在 config.yaml 里配好，或用参数）
-python -m genvideo --images ./images --videos ./videos
-
-# 图片和视频放在同一个目录
+# 图片和视频放在同一个目录（在 config.yaml 里配好，或用参数）
 python -m genvideo --media ./media
 ```
 
@@ -284,30 +283,48 @@ python -m genvideo --subtitle-font /path/to/font.ttf   # 指定字体（默认�
 
 - 字幕解析使用 **PyAV 的 Subtitle API**（`container.streams.subtitles` + `SubtitleStream.decode2`
   得到 `SubtitleSet`，读取 `AssSubtitle` 的文本与时间轴），无需额外第三方字幕库；
-- 渲染使用 Pillow 生成带描边与半透明底色的 RGBA 图层，再由 MoviePy 按时间区间叠加到成片；
 - 常见 PyAV 版本差异（如 16.x 的 `dialogue` 属性异常）已做回退兼容。
 
-#### 编码器与码率（性能）
+两种后端烧字幕的方式不同，样式参数（字号 / 颜色 / 底部距离 / 横竖屏两套值 / 去标点 / 最大宽度）都生效：
 
-默认使用软件编码 `libx264`（`preset=veryfast`），跨平台、画质与体积可控。需要更快时可用硬件编码：
+- **`frame` 后端**：Pillow 生成带描边与半透明底色的 RGBA 图层，再由 MoviePy 按时间区间叠加，底色是**圆角框**；
+- **`ffmpeg` 后端**：整轨字幕写成一份临时 `.ass`，用 libass 的 `ass` 滤镜一次烧录（字幕条数不影响滤镜图规模），
+  底色框是**直角方框**（libass 的 `BorderStyle=4`，不支持圆角）。中文字体按 `subtitle.font` 解析，
+  找不到时自动选系统中文字体。
+
+#### 编码器与渲染后端（性能）
+
+默认 `encoder: auto`，会自动探测并启用硬件编码器（macOS 的 VideoToolbox、NVIDIA 的 NVENC 等），探测不到才回退软件编码 `libx264`：
 
 ```bash
-# macOS：VideoToolbox 硬件编码（约 1.5~2.4 倍）
-python -m genvideo --encoder h264_videotoolbox
+# 默认：自动探测硬件编码器（已设为默认，无需显式指定）
+python -m genvideo
 
-# 自动探测可用硬件编码器，探测不到则回退 libx264
-python -m genvideo --encoder auto
+# 显式指定编码器
+python -m genvideo --encoder libx264            # 软件编码（跨平台、画质体积可控）
+python -m genvideo --encoder h264_videotoolbox  # macOS 硬编
+python -m genvideo --encoder h264_nvenc         # NVIDIA 硬编
 
 # 软件编码速度档位（越快画质略降）
-python -m genvideo --preset superfast
+python -m genvideo --encoder libx264 --preset superfast
 
 # 硬件编码器建议适当调高码率
 python -m genvideo --encoder h264_videotoolbox --bitrate 12000k
 ```
 
-为什么硬件编码不设为默认：`h264_videotoolbox` 仅 macOS 存在（Linux/Windows 是 `h264_nvenc` / `h264_qsv` / `h264_amf`），
-直接写死会在其它平台报错；且同码率下画质与体积通常不如 libx264，输出还会随 GPU/驱动/系统版本变化、不易复现。
-因此保留 libx264 为默认，需要时用 `--encoder auto` 自动探测并回退。
+`backend` 决定「帧如何生成与合成」：
+
+- `frame`（默认）：MoviePy 逐帧后端。支持视频混排、Ken Burns 动画、可插拔布局（fullscreen/card/hero），灵活但逐帧在 Python 层处理。
+- `ffmpeg`：纯 ffmpeg 滤镜链后端。把**缩放、转场、字幕全部下推到 ffmpeg**，整条管线在 ffmpeg 内部完成，配硬件编码器后接近剪辑软件速度。
+  图片轮播与**切片背景（视频段）**都走这条链路；整片只编码一次，实测 1080×1920@24fps 约 8 倍实时（≈190 fps）。
+
+```bash
+# 图片轮播 + 更快的滤镜链渲染
+python -m genvideo --backend ffmpeg
+```
+
+> 本地素材目录（`media.type: dir`）里含视频或动画时，`ffmpeg` 后端仍会报错并提示改用 `frame`——那条路径的
+> 定位/循环由 MoviePy 负责。切片库（`media.type: database`）固定走 `ffmpeg`，`backend` 参数会被忽略。
 
 ### 可用的视频尺寸预设
 
@@ -458,23 +475,34 @@ def test_generate_video_workflow():
 项目根目录的 `config.yaml` 保存各项默认值，**优先级：命令行参数 > config.yaml > 代码内置默认值**。
 
 ```yaml
-video:
-  size: HD_720P          # 尺寸预设或 "1280x720"
-  fps: 24                # 帧率（总帧数 = 时长 x fps，直接影响耗时）
-  duration: null         # 输出时长；null = 用完整音频（写法见下）
-  transition: 1.0        # 媒体切换过渡时长（秒）
-  encoder: libx264       # libx264 | h264_videotoolbox | ... | auto
-  preset: veryfast       # 仅 libx264 生效
-  bitrate: 5000k
-  animation: false       # 图片是否加随机缩放/平移动画
-  layout: fullscreen     # 画面布局组件：fullscreen | card
+size: HD_720P            # 尺寸预设或 "1280x720"
+fps: 24                  # 帧率（总帧数 = 时长 x fps，直接影响耗时）
+duration: null           # 输出时长；null = 用完整音频（写法见下）
+transition: 1.0          # 媒体切换过渡时长（秒）
+encoder: auto            # libx264 | h264_videotoolbox | h264_nvenc | ... | auto
+preset: veryfast         # 仅 libx264 生效
+bitrate: 5000k
+animation: false         # 图片是否加随机缩放/平移动画
+backend: frame           # frame（MoviePy 逐帧）| ffmpeg（滤镜链，更快；切片库固定用它）
+layout: fullscreen       # 画面布局组件：fullscreen | card | hero
+
+switch:
+  mode: paragraph        # paragraph（原文稿段落末尾）| silence（音频静音段）
+  min_pause: 0.3         # 两种模式共用：停顿时长下限（秒）；需小于段落间气口（CosyVoice 约 0.4s）
+  noise_threshold: -35   # 两种模式共用：判静音的阈值（dB）
+  min_interval: 5.0      # 两种模式共用：相邻切换点的最小间隔（秒）
+  min_chars: 40          # paragraph 模式：段落字数 > 该值才在段末切图（只数文字与数字）
 
 media:
-  images: assets/images            # 图片目录
-  videos: null                     # 视频目录（可选）
-  dir: null                        # 混合目录（图片+视频放一起）；设置后忽略上面两项
-  audio: assets/audio/audio.wav    # 音频完整路径（写目录则在该目录里找 audio.wav/audio.mp3）
+  dir: assets/images               # 素材目录（图片与视频混放，按文件名排序轮播）
+  audio: assets/audio/audio.m4a    # 音频完整路径（写目录则在该目录里找 audio.wav/audio.mp3）
   output: output/generated.mp4     # 输出文件（目录不存在会自动创建）
+  type: dir                        # dir（本地素材轮播，默认）| database（semantic-video 切片库）
+  database:                        # type=database 时生效（见「切片背景」章节）
+    db: /path/to/semantic_video.db # semantic-video 的 SQLite（只读）
+    model: BAAI/bge-base-zh-v1.5   # 向量模型名或本地路径
+    cache_dir: output/.clips       # 截取片段与向量缓存
+    priority_videos: []            # 开头几格优先用的影片（assets.id，按格序对应）：[7, 8] = 格 1 用影片 7、格 2 用影片 8
 
 subtitle:
   enabled: true          # 是否叠加字幕
@@ -492,12 +520,11 @@ subtitle:
   box_alpha: 150         # 底色透明度 0-255（0 = 只描边不画底色）
 ```
 
-**输出时长** `video.duration` 支持多种写法（可精确到毫秒），留空即用完整音频：
+**输出时长** `duration` 支持多种写法（可精确到毫秒），留空即用完整音频：
 
 ```yaml
-video:
-  duration: 00:03:00        # 3 分钟；也可写 180 / 180.5 / 180s / 3m / 1.5h / 3:00 / 00:03:00.250
-  # duration: null          # 不限制，用完整音频
+duration: 00:03:00          # 3 分钟；也可写 180 / 180.5 / 180s / 3m / 1.5h / 3:00 / 00:03:00.250
+# duration: null            # 不限制，用完整音频
 ```
 
 只写想改的键即可，其余自动回落内置默认值。例如做竖屏短视频的字幕样式：
@@ -518,11 +545,91 @@ python -m genvideo --subtitle-size 20      # 只改这一项，其余沿用 conf
 ```
 
 > `config.yaml` 解析失败会直接报错并指出文件路径（不会静默忽略你的配置）。
-> 读取它需要 `PyYAML`（已在 requirements.txt 中）。
+> 读取它需要 `PyYAML`（已在 pyproject.toml 中）。
+
+### 切片背景（semantic-video）
+
+把背景从「本地图片轮播」换成「按解说内容自动配影片镜头」：沿用现有切换点把时间轴切成格子，
+取每格内的字幕文字，与 semantic-video 库里每个切片的语义描述做向量相似度打分，取分数最高的
+切片作为该格第一镜；一格比这个切片长时，按得分顺序接续下一个候选（每格必有结果，
+日志会打印相似度与接续的镜头链，方便人工判断选片质量）。
+
+```bash
+# 1. 安装可选依赖（sentence-transformers）
+pip install -e ".[clips]"
+
+# 2. 首次运行会下载向量模型（约 95MB；境外站点先 proxy_on）
+#    如果 HF 镜像不可用，可临时指定官方站点：
+HF_ENDPOINT=https://huggingface.co python -m genvideo
+
+# 3. 在 config.yaml 打开
+#    media.type: database
+#    media.database.db: /Volumes/T9/code/semantic-video/output/semantic_video.db
+python -m genvideo
+```
+
+要点：
+
+- **直接查库**：`src` 以只读方式连接 semantic-video 的 SQLite（`media.database.db`），不导出清单。
+  读的是 `assets` + `units` 两表：`assets.kind='video'` 的单元当切片，`assets.kind='audio'` 的单元当音频素材；
+  库里没有可用数据（源文件缺失、描述为空/四个字段全为「无」、时间无效）时会打印汇总并跳过，需要对方修数据。
+- **音频层**：库里有 `kind='audio'` 素材时自动铺一层——BGM 取最长的那条当主调，循环铺满全片、首尾淡入淡出，
+  按 `units.loudness_db` 归一后与旁白混音；音效取「whoosh / swish / transition」类里最短的一条，
+  **结束在每个切换点上**（提前 `duration` 起播）。旁白 + 音效混成 key 送 `sidechaincompress` 闪避 BGM，
+  音效出现时 BGM 会被再压一档。音量/闪避参数是 `src/genvideo/utils/audio_mix.py` 顶部的常量。
+  音效由标签（`背景音乐 / 音效 / 环境音`）判用途，没有 CLAP 标签时按所在目录（`Audio/bgm`、`Audio/effect`）兜底。
+- **固定走 `ffmpeg` 滤镜链**：切片路径不再逐帧合成，`backend` 参数被忽略（传 `frame` 只会打印提示），
+  成片一次性编码，字幕由 libass 整轨烧录。
+- **画面按 fullscreen 铺满**：切片会缩放到成片尺寸并裁切（cover），`card` / `hero` 的布局参数不生效。
+- **开头指定影片**：`media.database.priority_videos` 按格序写影片 id（如 `[7, 8]`，即 `assets.id`），第 1 格优先用影片 7、
+  第 2 格优先用影片 8。它只把该影片的切片提到候选最前面，广告过滤 / 时长不足 / 片段去重规则照旧；
+  该影片没有可用切片时自动退回正常匹配，日志会打印每格的优先结果。
+- **横竖版跟随 `size`**：横屏成片（`HD_1080P` 等）优先挑横版切片，竖屏成片（`PORTRAIT_1080P`）优先挑竖版切片；
+  判断依据是源片尺寸（`assets.width/height`），只重排候选、不淘汰，同向切片用完后照常落到异向切片。
+  尺寸未知的切片不参与取舍。
+- **一格多镜**：第一镜取内容相关度最高的切片，剩余时长按得分顺序接续下一镜（广告 / 文字卡 /
+  本片用过的切片跳过，同一格内不重复），镜与镜之间硬切、格与格之间保留 `transition` 转场；
+  只有候选全部用完才回到循环填满（日志会标「循环填充」）。不足 1.5 秒的切片不单独成镜，避免闪帧。
+  截取结果与向量都存在 `media.database.cache_dir`，同一镜重复渲染直接复用（缓存文件名带版本前缀，
+  编码参数变化后旧片不会被误用）。同一 clip 被多个镜头选中时只从源片转码一次
+  （生成长度足够的「母版」），其余镜头从母版派生。
+- **耗时分布**：日志会打印 `[计时] 静音检测 / 切片截取 / 渲染` 三段耗时，便于定位瓶颈。
+  实测（1080×1920@24fps，整片 853.9 秒、42 个切换点）：
+
+  | 阶段 | 首轮（无缓存） | 再次运行（缓存命中） |
+  | --- | --- | --- |
+  | 静音检测 | 0.2s | 0.2s |
+  | 切片截取 | 157.1s | 11.9s（其中向量模型加载约 10s） |
+  | 渲染 | 122.8s | 124.7s |
+  | **总耗时** | **4 分 40 秒** | **2 分 17 秒** |
+
+  逐帧后端（`frame`）同一条片约 73 分 34 秒，即渲染环节快了约 40 倍（≈167~187 fps vs 4.65 fps）。
+- **匹配质量**：分数是余弦相似度，中文小模型下 0.4~0.6 属正常区间；想更准可以换更大的模型
+  （`media.database.model` 支持任意 sentence-transformers 模型名或本地路径）。
+- **画面预检（广告 / 文字卡）**：每格候选按得分从高到低检查，抽帧 OCR 后判两件事——
+  命中博彩/推广关键词（广告）或画面只有居中文字（片头片尾演职员表、章节标题卡）都跳过，改用下一个候选；
+  全部候选都命中时仍用最高分那个，保证视频照常生成。判定结果按切片缓存在 `ad_checks.json`，
+  重复渲染不重复识别。
+
+### 预览选中的片段
+
+渲染成片之前先看选片，不进入渲染：
+
+```bash
+python -m genvideo --preview
+```
+
+产出 `output/preview/`：
+
+- `index.html`：每格一张卡片——影片名、源区间、得分、内容、标签、描述、3 张缩略图，以及可点播的片段
+- `clips_preview.mp4`：每格取开头 1.5 秒硬切拼成的快剪片（无转场、无字幕、无音轨），用来感受节奏
+
+预览只读 `cache_dir` 里已经切好的片段，不重新解码源片；被画面预检（广告 / 文字卡）跳过的候选会列在页面末尾。
+仅对 `media.type: database` 生效。
 
 ### 画面布局组件
 
-画面层是**可插拔的组件**，用 `video.layout` 切换（`--layout` 可临时覆盖）。
+画面层是**可插拔的组件**，用 `layout` 切换（`--layout` 可临时覆盖）。
 内置两个，字幕是另一个独立组件，始终叠加在上面：
 
 | 组件 | 说明 |
@@ -530,11 +637,28 @@ python -m genvideo --subtitle-size 20      # 只改这一项，其余沿用 conf
 | `fullscreen` | 全屏铺满：图片覆盖式缩放 + 居中裁剪（默认） |
 | `card` | 卡片式：背景模糊压暗铺满 + 前景留边圆角卡片（不铺满）+ 标题 |
 
-```yaml
-video:
-  layout: card           # fullscreen | card
+`fullscreen` 的画面适配方式由 `fit` 控制（类比 CSS `background-size`），
+切片背景（`media.type: database`）共用同一个值：
 
-layout:
+```yaml
+layouts:
+  fullscreen:
+    fit: cover            # cover=裁剪铺满（默认，无黑边）
+                          # contain=完整显示，多余部分补黑边
+                          # fill=拉伸铺满，不保持比例
+    position: center      # 裁剪位置，仅 fit=cover 生效
+```
+
+`card` / `hero` 的前景图固定按 cover 取景，不受 `fit` 影响。
+
+切片背景用 `cover` 时，会先探测并裁掉源片自带的黑边（letterbox / pillarbox）。
+源片自己刻进画面的黑边不会被 cover 裁掉——宽高比与成片一致时（比如 16:9 片源
+里画着 2.39:1 画面），放大后黑边原样留在画面里。
+
+```yaml
+layout: card             # fullscreen | card
+
+layouts:
   card:
     inset: 0.07             # 卡片四周留白（占短边比例）
     radius: 40              # 圆角半径（像素）
@@ -554,7 +678,7 @@ python -m genvideo --layout card
 
 **新增一个组件**：在 `src/genvideo/utils/layouts.py` 里写一个函数（签名
 `fn(source_image, video_size, duration, options) -> frame(t)`），用
-`@register_layout("名字")` 注册即可，随后 `video.layout: 名字` 就能用。
+`@register_layout("名字")` 注册即可，随后 `layout: 名字` 就能用。
 
 ### VideoSize 预设类
 
@@ -595,13 +719,12 @@ genVideo/
 ├── README.md              # 项目说明文档
 ├── AGENTS.md              # 项目目标和依赖说明
 ├── pyproject.toml         # 项目元数据 / 依赖 / CLI 入口（genvideo 命令）
-├── requirements.txt       # Python 依赖（pip install -r 用，与 pyproject 同步）
 ├── assets/               # 素材（默认位置，可在 config.yaml 改）
 │   ├── images/           # 图片
-│   └── audio/            # 音频 audio.wav + 同名字幕 audio.srt
+│   └── audio/            # 音频 audio.<格式> + 同名字幕 audio.srt + 原文稿 audio.txt
 ├── output/               # 生成结果（自动创建）
 ├── scripts/
-│   └── cp-audio.sh        # 从 CosyVoice 同步音频与字幕到 assets/audio/
+│   └── cp-audio.sh        # 从 CosyVoice 的 gen_config.yaml 同步 音频/字幕/原文稿 到 assets/audio/
 ├── src/                  # 源码（src 布局，标准 Python 库项目）
 │   └── genvideo/
 │       ├── __init__.py    # 包元数据与轻量公共 API
@@ -609,12 +732,19 @@ genVideo/
 │       ├── config.py      # 配置管理（尺寸预设 + config.yaml 读取）
 │       ├── config.yaml    # 默认配置（目录/尺寸/帧率/编码器/字幕样式）
 │       ├── generate.py    # 主程序入口（create_slideshow + CLI main）
+│       ├── render/        # 渲染层（编码器选择 / 进度计时 / ffmpeg 滤镜链后端）
+│       │   ├── encoder.py # 硬件编码器探测 + auto 解析 + 编码参数
+│       │   ├── progress.py # 渲染进度与 fps 计时
+│       │   ├── subtitles_ass.py # ASS 字幕构建（libass 烧录用，横竖屏样式映射）
+│       │   └── ffmpeg.py  # ffmpeg 滤镜链后端（缩放/字幕/转场下推）
 │       └── utils/         # 工具模块
 │           ├── audio_utils.py    # 音频处理工具
 │           ├── media_utils.py    # 媒体处理工具（图片+视频）
 │           ├── image_utils.py    # 图片处理工具（兼容旧版）
 │           ├── video_utils.py    # 视频处理工具
 │           ├── subtitle_utils.py # 字幕解析与渲染
+│           ├── script_utils.py   # CosyVoice 三件套 + 原文稿段落切图时机
+│           ├── clip_utils.py     # semantic-video 切片背景：查库/匹配/截取
 │           ├── layouts.py        # 画面布局组件（fullscreen / card / hero，可插拔）
 │           ├── slideshow_utils.py # 轮播控制器
 │           └── animation_utils.py # 动画效果工具
@@ -663,18 +793,19 @@ genVideo/
 
 ### 常见问题
 
-#### 1. 找不到图片文件
+#### 1. 找不到素材文件
 
 ```
-错误: 未找到图片目录 `assets/images`。
+错误: 素材目录不存在: assets/images
+错误: 目录 `assets/images` 中没有可用的媒体文件。
 ```
 
 **解决方案**：
 
-- 把图片放入 `assets/images/`，或在 `config.yaml` 里改 `media.images`
-- 确保图片格式正确（jpg, jpeg, png, gif, webp, tiff, bmp）
-- 临时指定：`--images ./my_images`
-- 若你的图片在旧目录，可在 `config.yaml` 写 `media.images: media`
+- 把图片/视频放入 `assets/images/`，或在 `config.yaml` 里改 `media.dir`
+- 确保素材格式正确（图片 jpg/jpeg/png/gif/webp/tiff/bmp；视频 mp4/mov/avi/mkv/webm/m4v/flv）
+- 临时指定：`--media ./my_media`
+- 若素材在旧目录，可在 `config.yaml` 写 `media.dir: media`
 
 #### 2. 找不到音频文件
 

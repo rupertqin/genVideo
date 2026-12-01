@@ -32,6 +32,55 @@ class TestFormatAssTime:
         assert ass_mod.format_ass_time(-2) == "0:00:00.00"
 
 
+class TestSubtitleScaleUnits:
+    """字号单位：0~1 是占视频高度的比例，>1 是像素（换分辨率等比缩放）"""
+
+    def _opts(self, **kwargs):
+        base = {
+            "font_path": None,
+            "font_size": None,
+            "font_size_landscape": None,
+            "bottom_ratio": 0.08,
+            "bottom_ratio_landscape": 0.06,
+            "max_width_ratio": 0.9,
+            "line_spacing": 1.25,
+            "stroke_width": 0.055,
+            "strip_punct": False,
+            "text_color": (255, 255, 255, 255),
+            "box_color": (0, 0, 0, 0),
+        }
+        base.update(kwargs)
+        return base
+
+    @pytest.mark.parametrize(
+        "size,expected",
+        [((1280, 720), 36), ((1920, 1080), 54), ((3840, 2160), 108)],
+    )
+    def test_ratio_scales_with_height(self, size, expected):
+        metrics = ass_mod.resolve_metrics(size, self._opts(font_size=0.05))
+        assert metrics["fontsize"] == expected
+
+    def test_pixel_value_still_supported(self):
+        for size in ((1280, 720), (1920, 1080), (3840, 2160)):
+            metrics = ass_mod.resolve_metrics(size, self._opts(font_size=40))
+            assert metrics["fontsize"] == 40
+
+    def test_landscape_ratio_wins_on_wide_canvas(self):
+        opts = self._opts(font_size=0.021, font_size_landscape=0.052)
+        assert ass_mod.resolve_metrics((1920, 1080), opts)["fontsize"] == 56
+        assert ass_mod.resolve_metrics((1080, 1920), opts)["fontsize"] == 40
+
+    def test_shadow_scales_with_font(self):
+        small = ass_mod.resolve_metrics((1280, 720), self._opts(font_size=0.052))
+        large = ass_mod.resolve_metrics((3840, 2160), self._opts(font_size=0.052))
+        assert small["shadow"] == 2
+        assert large["shadow"] == 6  # 0.055 × 108 ≈ 5.94
+
+    def test_shadow_in_pixels_still_supported(self):
+        metrics = ass_mod.resolve_metrics((1920, 1080), self._opts(font_size=0.052, stroke_width=3))
+        assert metrics["shadow"] == 3
+
+
 class TestResolveMetrics:
     @staticmethod
     def _options(**overrides):

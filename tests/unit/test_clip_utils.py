@@ -189,7 +189,7 @@ class TestLoadAudioUnits:
         return str(db_path)
 
     def test_classifies_bgm_and_sfx_by_path(self, tmp_path, capsys):
-        """路径里有 bgm/loop 判定为背景音乐，其余按音效处理"""
+        """路径里有 bgm/loop 判定为配乐，其余按音效处理"""
         db_path = self._make_db(
             tmp_path,
             [
@@ -200,7 +200,7 @@ class TestLoadAudioUnits:
 
         units = load_audio_units(db_path)
 
-        assert [unit.role for unit in units] == ["bgm", "sfx"]
+        assert [unit.role for unit in units] == ["music", "sfx"]
         assert units[0].duration == pytest.approx(15.0)
         assert units[0].loudness_db == pytest.approx(-30.5)
         assert units[0].audio_id == "1-0"
@@ -212,7 +212,7 @@ class TestLoadAudioUnits:
 
         units = load_audio_units(db_path)
 
-        assert units[0].role == "bgm"
+        assert units[0].role == "music"
 
     def test_skips_missing_file(self, tmp_path):
         """源文件被清理的音频素材跳过，不阻塞生成"""
@@ -220,6 +220,35 @@ class TestLoadAudioUnits:
         os.remove(tmp_path / "Audio/effect/a.wav")
 
         assert load_audio_units(db_path) == []
+
+    def _with_db_role(self, tmp_path, rel_path, role):
+        db_path = self._make_db(tmp_path, [(rel_path, 30.0, -20.0, ())])
+        conn = sqlite3.connect(db_path)
+        conn.execute("ALTER TABLE units ADD COLUMN audio_role TEXT")
+        conn.execute("ALTER TABLE units ADD COLUMN role_score REAL")
+        conn.execute("UPDATE units SET audio_role = ?, role_score = 0.42", (role,))
+        conn.commit()
+        conn.close()
+        return db_path
+
+    def test_db_role_wins_over_path(self, tmp_path):
+        """素材库判好的 audio_role 是权威的，压过目录 / 文件名兜底"""
+        db_path = self._with_db_role(tmp_path, "Audio/配乐/track.wav", "ambience")
+
+        units = load_audio_units(db_path)
+
+        assert units[0].role == "ambience"     # 目录说 music，库里说 ambience，听库里的
+        assert units[0].role_source == "db"
+        assert units[0].role_score == pytest.approx(0.42)
+
+    def test_unknown_db_role_falls_back_to_path(self, tmp_path):
+        """库里的角色认不出来时退回目录兜底"""
+        db_path = self._with_db_role(tmp_path, "Audio/effect/whoosh.wav", "mystery")
+
+        units = load_audio_units(db_path)
+
+        assert units[0].role == "sfx"
+        assert units[0].role_source == "path"
 
 
 class TestSegmentTexts:

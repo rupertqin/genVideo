@@ -202,10 +202,41 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
     return clips
 
 
-# 音频素材分类：库里还没有 CLAP 语义标签时，按标签 → 所在目录 → 文件名兜底判断用途
-BGM_HINTS = ("bgm", "music", "theme", "loop", "soundtrack", "ambience")
-SFX_HINTS = ("effect", "sfx", "fx", "impact", "whoosh", "woosh")
-SFX_TAG_NAMES = ("音效", "环境音")
+# 音频素材的五类角色（与 semantic-video 的 units.audio_role 对齐）
+#   speech 是库里的语音素材（播客人声），不参与 BGM / 音效挑选
+AUDIO_ROLES: Tuple[str, ...] = ("music", "ambience", "sfx", "transition", "speech")
+
+# 旧写法与中文标签 → 规范角色；库里有 audio_role 时优先用库里的
+ROLE_ALIASES: Tuple[Tuple[str, str], ...] = (
+    ("bgm", "music"),
+    ("背景音乐", "music"),
+    ("配乐", "music"),
+    ("环境音", "ambience"),
+    ("音效", "sfx"),
+    ("转场", "transition"),
+)
+
+# 库里没有 audio_role 时的兜底：按标签 → 所在目录 → 文件名判断，中英文都要认
+ROLE_HINTS: Tuple[Tuple[str, str], ...] = (
+    ("环境音", "ambience"),
+    ("ambience", "ambience"),
+    ("转场", "transition"),
+    ("transition", "transition"),
+    ("音效", "sfx"),
+    ("effect", "sfx"),
+    ("sfx", "sfx"),
+    ("fx", "sfx"),
+    ("impact", "sfx"),
+    ("whoosh", "sfx"),
+    ("woosh", "sfx"),
+    ("配乐", "music"),
+    ("背景音乐", "music"),
+    ("bgm", "music"),
+    ("music", "music"),
+    ("theme", "music"),
+    ("loop", "music"),
+    ("soundtrack", "music"),
+)
 
 
 @dataclass
@@ -216,39 +247,60 @@ class AudioUnit:
     path: str
     name: str
     duration: float
-    role: str                  # bgm | sfx
+    role: str                  # music | ambience | sfx | transition | speech
     start: float = 0.0
     end: float = 0.0
     loudness_db: Optional[float] = None
     bpm: Optional[float] = None
+    # 素材自身的入退淡与内部静音占比：判断「能不能拿来循环」用
+    fade_in: Optional[float] = None
+    fade_out: Optional[float] = None
+    silence_ratio: Optional[float] = None
     description: str = ""
     tags: Tuple[str, ...] = ()
+    # 角色来源：db = 素材库判定（权威），path = 本项目按标签/目录兜底
+    role_source: str = "path"
+    role_score: Optional[float] = None
+    # 素材库里的原始 id：工程库用它做引用（跨库不建外键，只记来源）
+    asset_id: Optional[int] = None
+    unit_id: Optional[int] = None
+
+
+def _normalize_role(value: Optional[str]) -> Optional[str]:
+    """库里的 audio_role（或旧写法）规范成五类之一；认不出来返回 None"""
+    text = (value or "").strip().lower()
+    if not text:
+        return None
+    if text in AUDIO_ROLES:
+        return text
+    for alias, role in ROLE_ALIASES:
+        if alias in text:
+            return role
+    return None
 
 
 def _audio_role(path: str, name: str, tags: Sequence[str]) -> str:
     """
-    判断音频用途：语义标签 > 所在目录 > 文件名。
+    库里没有 audio_role 时的兜底：语义标签 > 所在目录 > 文件名。
 
-    目录优先级高于文件名，是因为素材库的目录是人工整理的（Audio/bgm、Audio/effect），
-    而文件名常带 noise（如 effect 目录里的 "...music-notification" 其实是音效）。
+    目录优先级高于文件名，是因为素材库的目录是人工整理的（配乐 / 环境音 / 音效 / 转场），
+    而文件名常带 noise（如音效目录里的 "...music-notification" 其实是音效）。
     只看直接目录，避免上级目录（临时目录、项目名）里的词干扰判断。
     """
-    if "背景音乐" in tags:
-        return "bgm"
-    if any(tag in SFX_TAG_NAMES for tag in tags):
-        return "sfx"
+    for tag in tags:
+        for hint, role in ROLE_HINTS:
+            if hint in tag:
+                return role
 
     folder = os.path.basename(os.path.dirname(path)).lower()
-    if any(hint in folder for hint in SFX_HINTS):
-        return "sfx"
-    if any(hint in folder for hint in BGM_HINTS):
-        return "bgm"
+    for hint, role in ROLE_HINTS:
+        if hint in folder:
+            return role
 
     lowered = name.lower()
-    if any(hint in lowered for hint in SFX_HINTS):
-        return "sfx"
-    if any(hint in lowered for hint in BGM_HINTS):
-        return "bgm"
+    for hint, role in ROLE_HINTS:
+        if hint in lowered:
+            return role
     return "sfx"  # 认不出来的一律当音效，避免误铺成背景音乐
 
 
@@ -264,12 +316,24 @@ def load_audio_units(db_path: Optional[str]) -> List[AudioUnit]:
     """
     connection, tables = _open_db(db_path)
     try:
+        # 老版本库没有 audio_role 列：按需降级到标签/目录兜底
+        unit_columns = {row[1] for row in connection.execute("PRAGMA table_info(units)")}
+        role_column = "u.audio_role" if "audio_role" in unit_columns else "NULL"
+        score_column = "u.role_score" if "role_score" in unit_columns else "NULL"
+        # 入退淡与静音占比同样是老版本库可能没有的列
+        fade_in_column = "u.fade_in" if "fade_in" in unit_columns else "NULL"
+        fade_out_column = "u.fade_out" if "fade_out" in unit_columns else "NULL"
+        silence_column = "u.silence_ratio" if "silence_ratio" in unit_columns else "NULL"
+
         rows = connection.execute(
-            """
+            f"""
             SELECT u.id AS unit_id, u.asset_id, u.idx,
                    a.path, a.name,
                    u.start_time, u.end_time, u.duration,
-                   u.loudness_db, u.bpm, u.description
+                   u.loudness_db, u.bpm, u.description,
+                   {fade_in_column} AS fade_in, {fade_out_column} AS fade_out,
+                   {silence_column} AS silence_ratio,
+                   {role_column} AS audio_role, {score_column} AS role_score
             FROM units u
             JOIN assets a ON a.id = u.asset_id
             WHERE a.kind = 'audio'
@@ -306,28 +370,47 @@ def load_audio_units(db_path: Optional[str]) -> List[AudioUnit]:
             continue
         tags = tuple(tag_map.get(row["unit_id"], ()))
         name = row["name"] or os.path.basename(path)
+        # 素材库的角色是权威（CLAP + 声学特征判的），没有才退回标签/目录兜底
+        db_role = _normalize_role(row["audio_role"])
         units.append(
             AudioUnit(
                 audio_id=f"{row['asset_id']}-{row['idx']}",
                 path=path,
                 name=name,
                 duration=duration,
-                role=_audio_role(path, name, tags),
+                role=db_role or _audio_role(path, name, tags),
                 start=start,
                 end=end,
                 loudness_db=(
                     float(row["loudness_db"]) if row["loudness_db"] is not None else None
                 ),
                 bpm=float(row["bpm"]) if row["bpm"] is not None else None,
+                fade_in=float(row["fade_in"]) if row["fade_in"] is not None else None,
+                fade_out=float(row["fade_out"]) if row["fade_out"] is not None else None,
+                silence_ratio=(
+                    float(row["silence_ratio"]) if row["silence_ratio"] is not None else None
+                ),
                 description=(row["description"] or "").strip(),
                 tags=tags,
+                role_source="db" if db_role else "path",
+                role_score=(
+                    float(row["role_score"]) if row["role_score"] is not None else None
+                ),
+                asset_id=int(row["asset_id"]),
+                unit_id=int(row["unit_id"]),
             )
         )
 
+    counts = {role: 0 for role in AUDIO_ROLES}
+    for unit in units:
+        counts[unit.role] = counts.get(unit.role, 0) + 1
+    from_db = sum(1 for unit in units if unit.role_source == "db")
     print(
         f"音频素材: 可用 {len(units)} 条"
-        f"（BGM {sum(1 for unit in units if unit.role == 'bgm')} / "
-        f"音效 {sum(1 for unit in units if unit.role == 'sfx')}"
+        f"（配乐 {counts.get('music', 0)} / 环境音 {counts.get('ambience', 0)} / "
+        f"音效 {counts.get('sfx', 0)} / 转场 {counts.get('transition', 0)}"
+        + (f" / 语音 {counts['speech']}" if counts.get("speech") else "")
+        + f"；角色来自素材库 {from_db} 条"
         + (f"，跳过源文件缺失或时长无效 {skipped}" if skipped else "")
         + ")"
     )

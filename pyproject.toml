@@ -26,6 +26,8 @@ dependencies = [
     "numpy>=1.20.0",
     "Pillow>=9.0.0",
     "PyYAML>=6.0",
+    # Cue Sheet（按文稿编排音频）走 OpenAI 兼容接口
+    "httpx>=0.24",
 ]
 
 [project.optional-dependencies]

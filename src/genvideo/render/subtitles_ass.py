@@ -13,7 +13,7 @@ ASS 字幕构建（供 ffmpeg 的 libass 滤镜烧录）。
     box_color(alpha=0)-> BorderStyle=1，Outline/Shadow 由 stroke_width 控制
     bottom_ratio      -> MarginV（距底部像素）
     max_width_ratio   -> MarginL / MarginR，配合 WrapStyle=0 自动折行
-    font_size         -> Fontsize（PlayResX/Y 取画布像素，字号即像素）
+    font_size         -> Fontsize（<=1 视为占视频高度的比例，>1 视为像素）
     strip_punct       -> 生成前用 normalize_punctuation 处理文本
 
 无法一一对应、有意舍弃的项：
@@ -31,6 +31,8 @@ from genvideo.utils.subtitle_utils import (
     SubtitleCue,
     find_default_font,
     normalize_punctuation,
+    resolve_font_size,
+    resolve_shadow_offset,
 )
 
 # 底色框的内边距占字号比例（与逐帧后端的 pad_x/pad_y 观感接近）
@@ -116,19 +118,16 @@ def resolve_metrics(size: Tuple[int, int], options: Optional[dict]) -> dict:
     width, height = int(size[0]), int(size[1])
     landscape = width > height
 
-    font_size = None
-    if landscape and options.get("font_size_landscape"):
-        font_size = options["font_size_landscape"]
-    elif options.get("font_size"):
-        font_size = options["font_size"]
-    font_size = int(font_size) if font_size else max(16, int(round(height * 0.05)))
+    font_size = resolve_font_size(
+        width, height, options.get("font_size"), options.get("font_size_landscape")
+    )
 
     bottom_ratio = options.get("bottom_ratio") or 0.08
     if landscape and options.get("bottom_ratio_landscape") is not None:
         bottom_ratio = options["bottom_ratio_landscape"]
 
     max_width_ratio = float(options.get("max_width_ratio") or 0.9)
-    stroke_width = int(options.get("stroke_width") or 0)
+    shadow_offset = resolve_shadow_offset(options.get("stroke_width"), font_size)
 
     text_color = tuple(options.get("text_color") or (255, 255, 255, 255))
     box_color = tuple(options.get("box_color") or (0, 0, 0, 0))
@@ -144,7 +143,7 @@ def resolve_metrics(size: Tuple[int, int], options: Optional[dict]) -> dict:
         # 无底色：只有右下偏移的柔和阴影
         border_style = 1
         outline = 0
-        shadow = max(1, stroke_width) if stroke_width > 0 else 0
+        shadow = shadow_offset
         back_color = ass_color(SHADOW_RGBA)
         outline_color = back_color
 
