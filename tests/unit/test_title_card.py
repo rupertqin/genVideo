@@ -14,6 +14,7 @@ from genvideo.render.title_card import (
     MAX_TITLE_LINES,
     _frame_background,
     grab_frame,
+    render_outro_clip,
     render_title_card,
     render_title_clip,
     save_title_card,
@@ -261,3 +262,53 @@ class TestRenderTitleClip:
         render_title_clip("标题", (240, 400), self._options(0.4, 0.3), str(target), fps=10)
         # 0.4 + 0.3 = 0.7s；取 0.65s 的帧仍然要拿得到
         assert grab_frame(str(target), at=0.65) is not None
+
+class TestRenderOutroClip:
+    """片尾：从清晰渐变到模糊，同时渐黑（与片头的对焦相反）"""
+
+    @staticmethod
+    def _background():
+        image = Image.new("RGB", (240, 400), (60, 60, 60))
+        draw = ImageDraw.Draw(image)
+        for y in range(0, 400, 4):
+            draw.rectangle([0, y, 240, y + 2], fill=(200, 200, 200))
+        return image
+
+    def _options(self, duration=0.8):
+        return {
+            "duration": duration,
+            "background_blur": 24,
+            "background_image": self._background(),
+        }
+
+    def test_no_image_returns_none(self, tmp_path):
+        target = tmp_path / "o.mp4"
+        options = self._options()
+        options["background_image"] = None
+        assert render_outro_clip((240, 400), options, str(target)) is None
+        assert not target.exists()
+
+    def test_zero_duration_returns_none(self, tmp_path):
+        target = tmp_path / "o.mp4"
+        assert render_outro_clip((240, 400), self._options(0.0), str(target)) is None
+
+    def test_blurs_and_darkens(self, tmp_path):
+        import numpy as np
+
+        target = tmp_path / "o.mp4"
+        path = render_outro_clip((240, 400), self._options(0.8), str(target), fps=20)
+        assert path == str(target)
+
+        def stats(image):
+            arr = np.asarray(image.convert("L"), dtype=np.float32)
+            lap = np.abs(
+                4 * arr[1:-1, 1:-1] - arr[:-2, 1:-1] - arr[2:, 1:-1]
+                - arr[1:-1, :-2] - arr[1:-1, 2:]
+            )
+            return float(arr.mean()), float(lap.var())
+
+        first_lum, first_sharp = stats(grab_frame(str(target), at=0.0))
+        last_lum, last_sharp = stats(grab_frame(str(target), at=0.7))
+        assert first_sharp > 100, "首帧还应该是清晰的"
+        assert last_sharp < first_sharp * 0.5, "片尾应该越来越糊"
+        assert last_lum < first_lum * 0.5, "片尾应该越来越黑"

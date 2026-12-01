@@ -107,6 +107,105 @@ def grab_frame(video_path: str, at: float = 0.5) -> Optional[Image.Image]:
     return None
 
 
+def grab_last_frame(video_path: str) -> Optional[Image.Image]:
+    """抽视频的**最后一帧**（片尾从那帧出发做失焦，避免画面跳一下）"""
+    path = str(video_path or "")
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        import tempfile
+
+        out = os.path.join(tempfile.mkdtemp(prefix="genvideo-outro-frame-"), "frame.png")
+        result = subprocess.run(
+            [
+                _ffmpeg_exe(), "-y", "-v", "error",
+                "-sseof", "-0.2", "-i", path,
+                "-frames:v", "1", out,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0 and os.path.isfile(out):
+            return Image.open(out).convert("RGB")
+    except Exception:  # noqa: BLE001 - 抽帧失败就不加片尾段
+        return None
+    return None
+
+
+def render_outro_clip(
+    size: Tuple[int, int],
+    options: Optional[dict],
+    path: str,
+    fps: int = 30,
+) -> Optional[str]:
+    """
+    渲染片尾视频：**从清晰渐变到模糊，同时渐黑**（与片头的对焦相反）。
+
+    与片头共用同一套「模糊版 ↔ 清晰版」线性混合，而不是逐帧调 radius：
+    高斯模糊的视觉强度是幂律的，逐帧递减会显得前段不动、末尾突然糊掉。
+    亮度用同一条进度曲线收尾，所以最后几帧既是全模糊也是全黑。
+
+    参数:
+        size: 画布 (宽, 高)
+        options: duration（片尾时长）/ background_image（末帧）/ background_blur（终点模糊）
+        path: 输出 mp4
+        fps: 帧率
+
+    返回:
+        str: 输出路径；时长为 0 或没有底图时返回 None
+    """
+    options = options or {}
+    duration = max(0.0, float(options.get("duration") or 0.0))
+    source = options.get("background_image")
+    if duration <= 0 or not isinstance(source, Image.Image):
+        return None
+
+    width, height = int(size[0]), int(size[1])
+    fps = max(1, int(fps))
+    frames = max(2, int(round(duration * fps)))
+
+    base = _title_background((width, height), options, blur=0.0, dim=0.0)
+    start_blur = max(0.0, float(options.get("background_blur") or 0.0))
+    blurred = base.filter(ImageFilter.GaussianBlur(start_blur)) if start_blur > 0 else base
+    base_pixels = np.asarray(base, dtype=np.float32)
+    blur_pixels = np.asarray(blurred, dtype=np.float32)
+
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    command = [
+        _ffmpeg_exe(), "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
+        "-r", str(fps), "-i", "-",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", str(fps),
+        path,
+    ]
+    process = subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+    )
+    try:
+        for index in range(frames):
+            progress = index / float(frames - 1)
+            # 前 70% 完成失焦，后 70% 完成变黑（两段重叠，不会「糊完再黑」）
+            focus = min(1.0, progress / 0.7)
+            gain = 1.0 - max(0.0, (progress - 0.3) / 0.7)
+            pixels = base_pixels + (blur_pixels - base_pixels) * focus
+            pixels = pixels * max(0.0, gain)
+            frame = Image.fromarray(np.clip(pixels, 0, 255).astype(np.uint8))
+            process.stdin.write(frame.tobytes())
+        process.stdin.close()
+    except Exception:
+        process.kill()
+        raise
+    finally:
+        error = process.stderr.read().decode("utf-8", "ignore")
+
+    if process.wait() != 0:
+        raise RuntimeError(f"ffmpeg 编码片尾失败: {error[:200]}")
+    return path
+
+
 def _frame_background(
     size: Tuple[int, int],
     options: dict,

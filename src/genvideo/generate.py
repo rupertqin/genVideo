@@ -91,7 +91,12 @@ from genvideo.render.encoder import (
     build_write_kwargs as _build_write_kwargs,
 )
 from genvideo.render.ffmpeg import render_slideshow_ffmpeg
-from genvideo.render.title_card import grab_frame, render_title_clip
+from genvideo.render.title_card import (
+    grab_frame,
+    grab_last_frame,
+    render_outro_clip,
+    render_title_clip,
+)
 from genvideo.render.progress import FpsMeter
 
 # create_slideshow 的程序化默认值（与 config.yaml 的内置默认同源）
@@ -810,6 +815,7 @@ def create_slideshow(media_items, audio_path, output_path,
     # 片头状态：database 分支里填充；其它模式没有片头（画面直接轮播）
     intro_seconds = 0.0
     intro_join = 0.0
+    outro_dir = None
     title_item = None
     title_clip_options = None
     intro_dir = None
@@ -957,6 +963,41 @@ def create_slideshow(media_items, audio_path, output_path,
             media_items = body_items
             render_points = body_points_out
             render_transitions = body_transitions
+
+        # ---- 片尾：从最后一镜的末帧出发，失焦 + 渐黑（与片头的对焦对称）----
+        # 不放在 ffmpeg 滤镜里做：ffmpeg 的 gblur 不接受时间变量，做不出连续对焦。
+        outro_fade = float((outro_options or {}).get("fade") or 0.0)
+        if outro_fade > 0 and media_items:
+            last_frame = grab_last_frame(media_items[-1].path)
+            if last_frame is not None:
+                try:
+                    outro_dir = tempfile.mkdtemp(prefix="genvideo-outro-")
+                    outro_path = render_outro_clip(
+                        stage_size,
+                        {
+                            "duration": outro_fade,
+                            "background_image": last_frame,
+                            "background_blur": float(
+                                (title_options or {}).get("background_blur") or 0.0
+                            ),
+                            "background_dim": 0.0,
+                        },
+                        os.path.join(outro_dir, "outro.mp4"),
+                        fps=fps,
+                    )
+                except Exception as error:  # noqa: BLE001 - 片尾失败不该阻断出片
+                    outro_path = None
+                    print(f"警告: 片尾渲染失败（{error}），本次不做失焦收尾")
+                if outro_path:
+                    media_items = list(media_items) + [
+                        MediaItem(path=outro_path, media_type=MediaType.VIDEO, name="片尾")
+                    ]
+                    render_points = list(render_points) + [render_points[-1] + outro_fade]
+                    render_transitions = list(render_transitions or []) + [0.0]
+                    outro_options = dict(outro_options or {})
+                    outro_options["extra"] = outro_fade
+                    print(f"片尾: {outro_fade:.1f}s 失焦 + 渐黑")
+
         print(f"[计时] 切片截取: {time.time() - _t_clip:.1f}s")
 
         # 音频层：多轨工程编译成混音计划（旁白 / 音乐 / 环境声 / 音效 / 转场）
@@ -1008,15 +1049,16 @@ def create_slideshow(media_items, audio_path, output_path,
             layout_options=layout_options,
             outro=outro_options,
         )
-        if outro_options:
+        if outro_options and outro_options.get("extra"):
             print(
-                f"片尾: {outro_options['fade']:.1f}s 画面渐黑"
-                f" + {outro_options['audio_fade']:.1f}s 音频淡出"
+                f"片尾: {outro_options['audio_fade']:.1f}s 音频淡出"
+                "（音乐/环境声，旁白不受影响）"
             )
         print(f"[计时] 渲染: {time.time() - _t_render:.1f}s")
         print(f"视频生成成功: {output_path}")
-        if intro_dir:
-            shutil.rmtree(intro_dir, ignore_errors=True)
+        for temp_dir in (intro_dir, outro_dir):
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
         return
 
     clips = []

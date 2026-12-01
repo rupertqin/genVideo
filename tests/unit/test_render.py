@@ -280,11 +280,11 @@ class TestBuildCommand:
 class TestAudioPlanCommand:
     """多轨音频计划（旁白 + 音乐 / 环境声 / 音效 / 转场）在 ffmpeg 命令里的接线"""
 
-    def _command(self, plan, durations=(45.0, 45.0)):
+    def _command(self, plan, durations=(45.0, 45.0), **kwargs):
         return ffmpeg_mod._build_command(
             self._media(2, MediaType.VIDEO), list(durations), "audio.m4a", "out.mp4",
             [1920, 1080], 24, 1.0, None, None, "libx264", "veryfast", "5000k",
-            None, None, (0, 0, 1920, 1080), audio_plan=plan,
+            None, None, (0, 0, 1920, 1080), audio_plan=plan, **kwargs,
         )
 
     @staticmethod
@@ -317,6 +317,28 @@ class TestAudioPlanCommand:
         assert "sidechaincompress" not in filters
         assert "alimiter=limit=0.95:level=0" in filters
         assert "[aout]" in command
+
+    def test_outro_fade_skips_narration(self):
+        """片尾淡出只压在音乐/环境声的 bus 上，旁白要说到最后一句"""
+        plan = self._plan(
+            tracks=[
+                AudioTrackPlan(
+                    role="music",
+                    events=[AudioEvent(path="/tmp/bgm.wav", at=0.0, duration=90.0)],
+                )
+            ]
+        )
+        command = self._command(plan, durations=(88.0, 2.0), outro={"fade": 1.5, "audio_fade": 1.5})
+        filters = self._filters(command)
+
+        # 淡出挂在 bus 上（音乐），而不是最终混音 [aout]（会把旁白一起压低）
+        assert "afade=t=out:st=88.5000:d=1.5000[busf0]" in filters
+        assert "afade=t=out:st=88.5000:d=1.5000[aout]" not in filters
+
+    def test_outro_fade_absent_without_tracks(self):
+        """只有旁白时不做任何淡出"""
+        command = self._command(self._plan(), durations=(88.0, 2.0), outro={"fade": 1.5, "audio_fade": 1.5})
+        assert "afade=t=out" not in self._filters(command)
 
     def test_music_track_loops_ducks_and_dips(self):
         plan = self._plan(
@@ -464,8 +486,8 @@ class TestAudioPlanCommand:
         filters = self._filters(self._command(plan))
         assert "enable='between" not in filters
 
-class TestFadeFilters:
-    """片头淡入 / 片尾渐黑：只加在最终画面上，关闭时不出现任何 fade"""
+class TestOutroFreeze:
+    """片尾画面由 render_outro_clip 渲染成独立片段（失焦 + 渐黑），ffmpeg 侧不再做 tpad/fade"""
 
     @staticmethod
     def _build(ass_path=None, **kwargs):
@@ -476,20 +498,12 @@ class TestFadeFilters:
             hero_rect=(0, 0, 1920, 1080), **kwargs,
         )
 
-    def test_no_fade_by_default(self):
-        fc = self._build()
-        assert "fade=" not in fc
+    def test_no_visual_fade_in_filter(self):
+        """ffmpeg 的 gblur 不接受时间变量，做不出连续对焦，所以这段不该出现在滤镜里"""
+        fc = self._build(outro={"fade": 1.5})
+        assert "tpad" not in fc
+        assert "fade=t=out" not in fc
 
-    def test_outro_fade_out(self):
-        fc = self._build(outro={"fade": 1.0, "audio_fade": 1.2})
-        assert "fade=t=out:st=7.0000:d=1.0000" in fc
-
-    def test_fade_clamped_to_total(self):
-        """淡出时长超过成片长度时按总长截断，不会出现负数起点"""
-        fc = self._build(outro={"fade": 99.0, "audio_fade": 0})
-        assert "fade=t=out:st=0.0000:d=8.0000" in fc
-
-    def test_ass_and_fade_both_present(self):
-        fc = self._build(ass_path="/tmp/a.ass", outro={"fade": 1.0, "audio_fade": 0})
+    def test_ass_still_rendered(self):
+        fc = self._build(ass_path="/tmp/a.ass", outro={"fade": 1.0})
         assert "ass=filename=/tmp/a.ass" in fc
-        assert "fade=t=out" in fc

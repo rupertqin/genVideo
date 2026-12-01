@@ -137,6 +137,7 @@ python -m genvideo --script output/script.yaml
 支持的媒体格式：
 
 **图片格式**：
+
 - JPG/JPEG
 - PNG
 - GIF
@@ -145,6 +146,7 @@ python -m genvideo --script output/script.yaml
 - BMP
 
 **视频格式**：
+
 - MP4
 - MOV
 - AVI
@@ -239,6 +241,7 @@ python -m genvideo --media ./media
 ```
 
 视频处理特性：
+
 - 视频会自动循环播放以匹配分配的时长
 - 视频会统一缩放到目标分辨率
 - 图片和视频可以混合排序使用
@@ -252,6 +255,9 @@ python -m genvideo --media ./media
 ```bash
 # 自动查找并叠加同名字幕
 python -m genvideo
+
+# 快速预览 无LLM
+python -m genvideo  --duration  10 --script output/script.yaml
 
 # 指定字幕文件
 python -m genvideo --subtitles ./speech.srt
@@ -299,13 +305,13 @@ font: /System/Library/Fonts/Supplemental/Songti.ttc#6   # 路径 + face 序号
 
 macOS 上实测可用的中文字体（`font` 可以直接写 family 名）：
 
-| family | 字重（face 序号） | 文件 |
-|---|---|---|
-| `Hiragino Sans GB` | W3 `#0`、W6 `#2` | `/System/Library/Fonts/Hiragino Sans GB.ttc` |
-| `Heiti SC` | Light `#1`、Medium `#1` | `STHeiti Light.ttc` / `STHeiti Medium.ttc` |
-| `Songti SC` | Regular `#6`、Bold `#1`、Black `#0`、Light `#3` | `Supplemental/Songti.ttc` |
-| `STSong` | Regular `#4` | 同上 |
-| `LXGW WenKai Medium`（霞鹜文楷） | Regular `#0` | `~/Library/Fonts/LXGWWenKai-Medium.ttf` |
+| family                           | 字重（face 序号）                               | 文件                                         |
+| -------------------------------- | ----------------------------------------------- | -------------------------------------------- |
+| `Hiragino Sans GB`               | W3 `#0`、W6 `#2`                                | `/System/Library/Fonts/Hiragino Sans GB.ttc` |
+| `Heiti SC`                       | Light `#1`、Medium `#1`                         | `STHeiti Light.ttc` / `STHeiti Medium.ttc`   |
+| `Songti SC`                      | Regular `#6`、Bold `#1`、Black `#0`、Light `#3` | `Supplemental/Songti.ttc`                    |
+| `STSong`                         | Regular `#4`                                    | 同上                                         |
+| `LXGW WenKai Medium`（霞鹜文楷） | Regular `#0`                                    | `~/Library/Fonts/LXGWWenKai-Medium.ttf`      |
 
 **字重怎么生效**（容易踩坑）：libass 只按 **family 名**找字体，不认 face 序号，所以
 「解析到 `#6`」还不够。实际做法分两种：
@@ -466,9 +472,9 @@ python -m pytest tests/ -n auto
 
 #### 各模块覆盖率详情
 
-| 模块                     | 覆盖率 | 状态      |
-| ------------------------ | ------ | --------- |
-| config.py                | 100%   | ✅ 优秀   |
+| 模块                              | 覆盖率 | 状态      |
+| --------------------------------- | ------ | --------- |
+| config.py                         | 100%   | ✅ 优秀   |
 | genvideo/utils/image_utils.py     | 100%   | ✅ 优秀   |
 | genvideo/utils/video_utils.py     | 100%   | ✅ 优秀   |
 | genvideo/utils/slideshow_utils.py | 91%    | ✅ 良好   |
@@ -524,57 +530,57 @@ def test_generate_video_workflow():
 项目根目录的 `config.yaml` 保存各项默认值，**优先级：命令行参数 > config.yaml > 代码内置默认值**。
 
 ```yaml
-mode: llm                # 编排模式（选片 + 音频共用）：llm（模型编排）| embedding（向量 + 启发式）
-script: output/script.yaml  # 编排产物（当前承载声音轨道），--script 直接消费它
-size: HD_720P            # 尺寸预设或 "1280x720"
-fps: 24                  # 帧率（总帧数 = 时长 x fps，直接影响耗时）
-duration: null           # 输出时长；null = 用完整音频（写法见下）
-transition: 1.0          # 媒体切换过渡时长（秒）
-encoder: auto            # libx264 | h264_videotoolbox | h264_nvenc | ... | auto
-preset: veryfast         # 仅 libx264 生效
+mode: llm # 编排模式（选片 + 音频共用）：llm（模型编排）| embedding（向量 + 启发式）
+script: output/script.yaml # 编排产物（当前承载声音轨道），--script 直接消费它
+size: HD_720P # 尺寸预设或 "1280x720"
+fps: 24 # 帧率（总帧数 = 时长 x fps，直接影响耗时）
+duration: null # 输出时长；null = 用完整音频（写法见下）
+transition: 1.0 # 媒体切换过渡时长（秒）
+encoder: auto # libx264 | h264_videotoolbox | h264_nvenc | ... | auto
+preset: veryfast # 仅 libx264 生效
 bitrate: 5000k
-animation: false         # 图片是否加随机缩放/平移动画
-backend: frame           # frame（MoviePy 逐帧）| ffmpeg（滤镜链，更快；切片库固定用它）
-layout: fullscreen       # 画面布局组件：fullscreen | card | hero
+animation: false # 图片是否加随机缩放/平移动画
+backend: frame # frame（MoviePy 逐帧）| ffmpeg（滤镜链，更快；切片库固定用它）
+layout: fullscreen # 画面布局组件：fullscreen | card | hero
 
 switch:
-  mode: paragraph        # paragraph（原文稿段落末尾）| silence（音频静音段）
-  min_pause: 0.3         # 两种模式共用：停顿时长下限（秒）；需小于段落间气口（CosyVoice 约 0.4s）
-  noise_threshold: -35   # 两种模式共用：判静音的阈值（dB）
-  min_interval: 5.0      # 两种模式共用：相邻切换点的最小间隔（秒）
-  min_chars: 40          # paragraph 模式：段落字数 > 该值才在段末切图（只数文字与数字）
+  mode: paragraph # paragraph（原文稿段落末尾）| silence（音频静音段）
+  min_pause: 0.3 # 两种模式共用：停顿时长下限（秒）；需小于段落间气口（CosyVoice 约 0.4s）
+  noise_threshold: -35 # 两种模式共用：判静音的阈值（dB）
+  min_interval: 5.0 # 两种模式共用：相邻切换点的最小间隔（秒）
+  min_chars: 40 # paragraph 模式：段落字数 > 该值才在段末切图（只数文字与数字）
 
 media:
-  dir: assets/images               # 素材目录（图片与视频混放，按文件名排序轮播）
-  audio: assets/audio/audio.m4a    # 音频完整路径（写目录则在该目录里找 audio.wav/audio.mp3）
-  output: output/generated.mp4     # 输出文件（目录不存在会自动创建）
-  type: dir                        # dir（本地素材轮播，默认）| database（semantic-video 切片库）
-  database:                        # type=database 时生效（见「切片背景」章节）
+  dir: assets/images # 素材目录（图片与视频混放，按文件名排序轮播）
+  audio: assets/audio/audio.m4a # 音频完整路径（写目录则在该目录里找 audio.wav/audio.mp3）
+  output: output/generated.mp4 # 输出文件（目录不存在会自动创建）
+  type: dir # dir（本地素材轮播，默认）| database（semantic-video 切片库）
+  database: # type=database 时生效（见「切片背景」章节）
     db: /path/to/semantic_video.db # semantic-video 的 SQLite（只读）
-    model: BAAI/bge-base-zh-v1.5   # 向量模型名或本地路径
-    cache_dir: output/.clips       # 截取片段与向量缓存
-    priority_videos: []            # 开头几格优先用的影片（assets.id，按格序对应）：[7, 8] = 格 1 用影片 7、格 2 用影片 8
+    model: BAAI/bge-base-zh-v1.5 # 向量模型名或本地路径
+    cache_dir: output/.clips # 截取片段与向量缓存
+    priority_videos: [] # 开头几格优先用的影片（assets.id，按格序对应）：[7, 8] = 格 1 用影片 7、格 2 用影片 8
 
 subtitle:
-  enabled: true          # 是否叠加字幕
-  path: null             # null = 自动查找与音频同名的 .srt
-  font: null             # null = 自动选择系统中文字体
-  size: null             # 字号（像素）；null = 按视频高度自适应（height x 0.05）
+  enabled: true # 是否叠加字幕
+  path: null # null = 自动查找与音频同名的 .srt
+  font: null # null = 自动选择系统中文字体
+  size: null # 字号（像素）；null = 按视频高度自适应（height x 0.05）
 
-  bottom: 0.08           # 距底部高度比例
-  max_width: 0.9         # 单行最大宽度比例，超出自动折行
-  line_spacing: 1.25     # 行距倍数
-  stroke_width: 3        # 描边宽度（像素）
+  bottom: 0.08 # 距底部高度比例
+  max_width: 0.9 # 单行最大宽度比例，超出自动折行
+  line_spacing: 1.25 # 行距倍数
+  stroke_width: 3 # 描边宽度（像素）
 
-  text_color: "#FFFFFF"  # "#RRGGBB" / "#RRGGBBAA" / [r, g, b]
-  box_color: [0, 0, 0]   # 文字底色
-  box_alpha: 150         # 底色透明度 0-255（0 = 只描边不画底色）
+  text_color: "#FFFFFF" # "#RRGGBB" / "#RRGGBBAA" / [r, g, b]
+  box_color: [0, 0, 0] # 文字底色
+  box_alpha: 150 # 底色透明度 0-255（0 = 只描边不画底色）
 ```
 
 **输出时长** `duration` 支持多种写法（可精确到毫秒），留空即用完整音频：
 
 ```yaml
-duration: 00:03:00          # 3 分钟；也可写 180 / 180.5 / 180s / 3m / 1.5h / 3:00 / 00:03:00.250
+duration: 00:03:00 # 3 分钟；也可写 180 / 180.5 / 180s / 3m / 1.5h / 3:00 / 00:03:00.250
 # duration: null            # 不限制，用完整音频
 ```
 
@@ -657,23 +663,23 @@ python -m genvideo
     只在重叠的那几秒降 6dB，前后各留 0.15s / 0.08s 的过渡，不重叠的部分保持原音量。
     压缩器的 attack/release 会把 2 秒 whoosh 的音头一起压掉，所以按时间轴静态控制更可控、也能手改。
     重叠短于 0.15s 不处理。参数见 `audio_mix.py` 的 `SFX_DUCK_*`。
-  音量与闪避参数是 `src/genvideo/utils/audio_mix.py` 顶部的常量，各轨目标电平是 `audio/script.py` 的 `TARGET_LOUDNESS`。
-  **选材依据写进工程文件**：每条 clip 可带 `selection`（`method: llm|clap|rule`、`reason`、
-  `score`、`model`），只用于追溯、不参与渲染；旧工程没有这个字段照常渲染。
-  音效由标签（`背景音乐 / 音效 / 环境音`）判用途，没有 CLAP 标签时按所在目录（`Audio/bgm`、`Audio/effect`）兜底。
-  **音频标签按维度使用**：素材库按 `乐器 / 事件 / 来源 / 情绪 / 风格 / 质感 / 节奏 / 结构 / 用途 / 人声特征`
-  十个维度独立判定，读进 `AudioUnit.tag_details`（含维度、来源、置信状态、分数），提示词里写成
-  `标签 事件·滴水、来源·雨声/雷声` 这样带维度、同维度合并的形式（最多 5 个）​。`status=uncertain`
-  （维度内前两名太近）的标签**不进提示词**，否则模型会把噪声当特征（例如把雨声说成雷声）；
-  只有全部标签都不可信时才退而用原名做角色兜底。
-  **描述只取语义部分**：素材库的 `description` 以技术参数为主（`时长 15.0s / 44.1kHz / 响度 -30.5
-  dBFS / 谱质心 2670Hz / 风格：雨声、雷声`），而清单里已经单独列了时长与响度，原文照搬既重复又会
-  把末尾真正的语义挤出 40 字窗口。`semantic_description` 只取「风格：」之后的部分（无该标记时按
-  `/` 切段、丢掉含技术参数的段），再与标签去重——标签已经说过的词不重复，只补 `（钢琴、合唱）`。
-  `description_source`（`vlm` / `clap` / `dsp`）与 `role_margin`（角色判定第一名与第二名的分差）
-  一并读入：前者判断描述是否有语义，后者衡量角色判定可靠度。老版库没有这些列时逐列降级。
-  **转场只挑中性气流声**：先看标签（`事件·呼啸`、`来源·风声`），再看文件名（`whoosh / air / sweep`），
-  鼓点、riser、喜剧音效两类都不沾，一律排除；池里没有中性素材就不挂转场。
+    音量与闪避参数是 `src/genvideo/utils/audio_mix.py` 顶部的常量，各轨目标电平是 `audio/script.py` 的 `TARGET_LOUDNESS`。
+    **选材依据写进工程文件**：每条 clip 可带 `selection`（`method: llm|clap|rule`、`reason`、
+    `score`、`model`），只用于追溯、不参与渲染；旧工程没有这个字段照常渲染。
+    音效由标签（`背景音乐 / 音效 / 环境音`）判用途，没有 CLAP 标签时按所在目录（`Audio/bgm`、`Audio/effect`）兜底。
+    **音频标签按维度使用**：素材库按 `乐器 / 事件 / 来源 / 情绪 / 风格 / 质感 / 节奏 / 结构 / 用途 / 人声特征`
+    十个维度独立判定，读进 `AudioUnit.tag_details`（含维度、来源、置信状态、分数），提示词里写成
+    `标签 事件·滴水、来源·雨声/雷声` 这样带维度、同维度合并的形式（最多 5 个）​。`status=uncertain`
+    （维度内前两名太近）的标签**不进提示词**，否则模型会把噪声当特征（例如把雨声说成雷声）；
+    只有全部标签都不可信时才退而用原名做角色兜底。
+    **描述只取语义部分**：素材库的 `description` 以技术参数为主（`时长 15.0s / 44.1kHz / 响度 -30.5
+dBFS / 谱质心 2670Hz / 风格：雨声、雷声`），而清单里已经单独列了时长与响度，原文照搬既重复又会
+    把末尾真正的语义挤出 40 字窗口。`semantic_description` 只取「风格：」之后的部分（无该标记时按
+    `/` 切段、丢掉含技术参数的段），再与标签去重——标签已经说过的词不重复，只补 `（钢琴、合唱）`。
+    `description_source`（`vlm` / `clap` / `dsp`）与 `role_margin`（角色判定第一名与第二名的分差）
+    一并读入：前者判断描述是否有语义，后者衡量角色判定可靠度。老版库没有这些列时逐列降级。
+    **转场只挑中性气流声**：先看标签（`事件·呼啸`、`来源·风声`），再看文件名（`whoosh / air / sweep`），
+    鼓点、riser、喜剧音效两类都不沾，一律排除；池里没有中性素材就不挂转场。
 - **固定走 `ffmpeg` 滤镜链**：切片路径不再逐帧合成，`backend` 参数被忽略（传 `frame` 只会打印提示），
   成片一次性编码，字幕由 libass 整轨烧录。
 - **画面按 fullscreen 铺满**：切片会缩放到成片尺寸并裁切（cover），`card` / `hero` 的布局参数不生效。
@@ -692,14 +698,15 @@ python -m genvideo
 - **耗时分布**：日志会打印 `[计时] 静音检测 / 切片截取 / 渲染` 三段耗时，便于定位瓶颈。
   实测（1080×1920@24fps，整片 853.9 秒、42 个切换点）：
 
-  | 阶段 | 首轮（无缓存） | 再次运行（缓存命中） |
-  | --- | --- | --- |
-  | 静音检测 | 0.2s | 0.2s |
-  | 切片截取 | 157.1s | 11.9s（其中向量模型加载约 10s） |
-  | 渲染 | 122.8s | 124.7s |
-  | **总耗时** | **4 分 40 秒** | **2 分 17 秒** |
+  | 阶段       | 首轮（无缓存） | 再次运行（缓存命中）            |
+  | ---------- | -------------- | ------------------------------- |
+  | 静音检测   | 0.2s           | 0.2s                            |
+  | 切片截取   | 157.1s         | 11.9s（其中向量模型加载约 10s） |
+  | 渲染       | 122.8s         | 124.7s                          |
+  | **总耗时** | **4 分 40 秒** | **2 分 17 秒**                  |
 
   逐帧后端（`frame`）同一条片约 73 分 34 秒，即渲染环节快了约 40 倍（≈167~187 fps vs 4.65 fps）。
+
 - **匹配质量**：分数是余弦相似度，中文小模型下 0.4~0.6 属正常区间；想更准可以换更大的模型
   （`media.database.model` 支持任意 sentence-transformers 模型名或本地路径）。
 - **CLAP 模式的中文处理**：`audio.mode: embedding` 用 CLAP 编码段落，而 CLAP 的文本塔是英文语料
@@ -722,23 +729,23 @@ python -m genvideo
 ```yaml
 title:
   enabled: true
-  text: 刻奇与幻想，昆德拉与拉康   # null = media.title → 文稿文件名
-  duration: 0.8                    # 独占时长（秒）
-  font: Songti SC                  # 与 subtitle.font 同一套写法
-  size: 0.09                       # 占视频高度的比例（1080p 约 97px）
+  text: 刻奇与幻想，昆德拉与拉康 # null = media.title → 文稿文件名
+  duration: 0.8 # 独占时长（秒）
+  font: Songti SC # 与 subtitle.font 同一套写法
+  size: 0.09 # 占视频高度的比例（1080p 约 97px）
   color: "#FFFFFF"
-  background_mode: frame           # frame = 正片第一镜的一帧做底（默认）；color = 纯色
-  background_dim: 0.25             # 压暗强度（0 不压暗，1 全黑），与模糊一起随片头收敛到 0
-  background_blur: 36              # **起始**模糊半径（像素）：对焦渐变的起点，收尾归零
-  background: "#000000"            # background_mode=color 时的底色
-  fade_in: null                    # 淡入：null = 整段匀速渐变；数字 = 秒；0 = 直接出现
-  fade_out: 0.4                    # 片头 → 正文的交叉淡化（秒），0 = 硬切
-  max_width: 0.86                  # 超过这个宽度自动折行/缩字号
+  background_mode: frame # frame = 正片第一镜的一帧做底（默认）；color = 纯色
+  background_dim: 0.25 # 压暗强度（0 不压暗，1 全黑），与模糊一起随片头收敛到 0
+  background_blur: 36 # **起始**模糊半径（像素）：对焦渐变的起点，收尾归零
+  background: "#000000" # background_mode=color 时的底色
+  fade_in: null # 淡入：null = 整段匀速渐变；数字 = 秒；0 = 直接出现
+  fade_out: 0.4 # 片头 → 正文的交叉淡化（秒），0 = 硬切
+  max_width: 0.86 # 超过这个宽度自动折行/缩字号
 
 outro:
   enabled: true
-  fade: 1.0                        # 画面渐黑（秒）
-  audio_fade: 1.2                  # 音频淡出（秒），null = 与 fade 一致
+  fade: 1.5       # 额外延长的片尾（秒）：末帧失焦 + 渐黑
+  audio_fade: null  # 音乐/环境声/音效的淡出；null = 与 fade 一致。旁白不参与
 ```
 
 几个要点：
@@ -756,6 +763,14 @@ outro:
   淡化开始之间是**清晰背景 + 完整标题 + 无字幕**的静止画面（0.8s 片头约 0.2s 窗口，
   即 0.6~0.8s）。想截封面就取这一段：`ffmpeg -ss 0.75 -i output/generated.mp4 -frames:v 1 cover.png`；
   想要更长的窗口就把 `title.duration` 调大（窗口按比例变长）；
+- **片尾与片头对称，重在 `background_blur`**：片尾不是简单变黑，而是从最后一镜的末帧出发，
+  **由清晰渐变到模糊、同时渐黑**，用的就是片头那套「模糊版 ↔ 清晰版」混合和同一个
+  `title.background_blur`（片头是它的模糊起点，片尾是模糊终点）。`outro.fade` 秒是**额外加在
+  成片末尾**的一段独立视频，所以 `--duration 8` 实际输出 8 + 0.8（片头）+ 1.5（片尾）= 10.3s；
+  之前是在最后 1.5s 内渐黑，最后一句旁白还没说完画面就黑了；
+- **只淡音乐，不动旁白**：`audio_fade` 挂在音乐/环境声/音效的 bus 上，旁白那条线不进淡出
+  （结尾被压低会听不清最后一句）。音频会截在正文结束处、之后补静音，所以片尾黑场是安静的；
+  只有旁白、没有其他轨道时完全不淡出；
 - **两段渐变速率要对齐**：片头内部（0~0.8s）与「片头 → 正文」的交叉淡化是两段渐变，
   如果交叉段太快，观感就是「一直很慢，最后一秒突然一亮」。把 `background_dim` 压到 0.25
   （片头全亮时亮度接近正文）并把 `fade_out` 拉到 0.4s，两段每帧变化量就基本一致
@@ -792,10 +807,10 @@ python -m genvideo --preview
 画面层是**可插拔的组件**，用 `layout` 切换（`--layout` 可临时覆盖）。
 内置两个，字幕是另一个独立组件，始终叠加在上面：
 
-| 组件 | 说明 |
-|---|---|
-| `fullscreen` | 全屏铺满：图片覆盖式缩放 + 居中裁剪（默认） |
-| `card` | 卡片式：背景模糊压暗铺满 + 前景留边圆角卡片（不铺满）+ 标题 |
+| 组件         | 说明                                                        |
+| ------------ | ----------------------------------------------------------- |
+| `fullscreen` | 全屏铺满：图片覆盖式缩放 + 居中裁剪（默认）                 |
+| `card`       | 卡片式：背景模糊压暗铺满 + 前景留边圆角卡片（不铺满）+ 标题 |
 
 `fullscreen` 的画面适配方式由 `fit` 控制（类比 CSS `background-size`），
 切片背景（`media.type: database`）共用同一个值：
@@ -803,10 +818,11 @@ python -m genvideo --preview
 ```yaml
 layouts:
   fullscreen:
-    fit: cover            # cover=裁剪铺满（默认，无黑边）
-                          # contain=完整显示，多余部分补黑边
-                          # fill=拉伸铺满，不保持比例
-    position: center      # 裁剪位置，仅 fit=cover 生效
+    fit:
+      cover # cover=裁剪铺满（默认，无黑边）
+      # contain=完整显示，多余部分补黑边
+      # fill=拉伸铺满，不保持比例
+    position: center # 裁剪位置，仅 fit=cover 生效
 ```
 
 `card` / `hero` 的前景图固定按 cover 取景，不受 `fit` 影响。
@@ -816,19 +832,19 @@ layouts:
 里画着 2.39:1 画面），放大后黑边原样留在画面里。
 
 ```yaml
-layout: card             # fullscreen | card
+layout: card # fullscreen | card
 
 layouts:
   card:
-    inset: 0.07             # 卡片四周留白（占短边比例）
-    radius: 40              # 圆角半径（像素）
-    shadow: 24              # 阴影模糊半径（0 = 不画）
-    background_blur: 24     # 背景模糊半径（0 = 不模糊）
+    inset: 0.07 # 卡片四周留白（占短边比例）
+    radius: 40 # 圆角半径（像素）
+    shadow: 24 # 阴影模糊半径（0 = 不画）
+    background_blur: 24 # 背景模糊半径（0 = 不模糊）
     background_darken: 0.35 # 背景压暗强度 0~1
-    title: null             # 标题；null = 用片头的 title.text
+    title: null # 标题；null = 用片头的 title.text
     title_size: 60
     title_color: "#FFFFFF"
-    title_position: top     # top | bottom
+    title_position: top # top | bottom
 ```
 
 ```bash

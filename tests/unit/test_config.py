@@ -494,7 +494,7 @@ class TestTitleAndOutro:
         from genvideo.config import outro_options
 
         result = outro_options({})
-        assert result == {"fade": 1.0, "audio_fade": 1.2}
+        assert result == {"fade": 1.5, "audio_fade": 1.5}
 
     def test_outro_disabled_returns_none(self):
         from genvideo.config import outro_options

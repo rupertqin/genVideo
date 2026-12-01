@@ -360,6 +360,7 @@ def _build_audio_filters(
     tracks: Sequence,
     total: float,
     source_index: dict,
+    outro_fade: float = 0.0,
 ) -> Tuple[str, str]:
     """
     组装多轨音频滤镜链。
@@ -373,6 +374,9 @@ def _build_audio_filters(
 
     断口用 ``volume`` 时间线门控而不是 sidechain：sidechaincompress 对带 adelay 的短 key
     会错位（实测输出被推迟、时长翻倍），而转场时间点是已知的，直接按 t 门控更准。
+
+    ``outro_fade`` 只作用在 bus（音乐 / 环境声 / 音效 / 转场），**旁白不参与**：
+    旁白是说话的，结尾被压低会听不清最后一句。
 
     返回:
         (filter 片段, 输出标签)
@@ -498,6 +502,17 @@ def _build_audio_filters(
             current = f"[t{index}d]"
         buses.append(current)
 
+    # 4.5 片尾音频淡出：只压 bus，旁白（mix_label）不参与
+    if outro_fade > 0 and buses:
+        start = max(0.0, total - outro_fade)
+        faded: List[str] = []
+        for position, label in enumerate(buses):
+            parts.append(
+                f"{label}afade=t=out:st={start:.4f}:d={outro_fade:.4f}[busf{position}]"
+            )
+            faded.append(f"[busf{position}]")
+        buses = faded
+
     # 5. 总混
     inputs = (mix_label or "") + "".join(buses)
     count = (1 if mix_label else 0) + len(buses)
@@ -589,6 +604,11 @@ def _build_command(
         command += ["-i", audio_path]
         source_index[audio_path] = audio_idx
 
+    # 片尾段额外追加的秒数（音频要在正文结束处截断，再补静音到视频总长）
+    outro_extra = 0.0
+    if outro:
+        outro_extra = max(0.0, float(outro.get("extra") or 0.0))
+
     filters = _build_filter_complex(
         durations, media_items, size, fps, transition, ass_path, fontsdir,
         img_base=img_base, mask_idx=mask_idx, has_bg=has_bg,
@@ -599,20 +619,27 @@ def _build_command(
 
     audio_label = None
     if audio_plan is not None and not audio_plan.is_empty():
+        audio_fade = 0.0
+        if outro:
+            audio_fade = min(float(outro.get("audio_fade") or 0.0), total)
         audio_filters, audio_label = _build_audio_filters(
-            audio_plan.narration, audio_plan.tracks, total, source_index
+            audio_plan.narration,
+            audio_plan.tracks,
+            total,
+            source_index,
+            outro_fade=audio_fade,
         )
         filters = f"{filters};{audio_filters}"
 
-    # 片尾音频淡出：挂在最终混音（或单条旁白）之后，旁白说完即止
-    if outro and float(outro.get("audio_fade") or 0.0) > 0:
-        audio_fade = min(float(outro["audio_fade"]), total)
-        fade_start = max(0.0, total - audio_fade)
-        source = audio_label or f"[{audio_idx}:a]"
+    # 片尾是「延长」出来的：音频必须截在原总长，否则旁白会继续说进黑场。
+    # 截断后补等长静音，让音轨和视频一样长。
+    if outro_extra > 0:
+        body_total = max(0.0, total - outro_extra)
+        source = audio_label or f"[{audio_idx}:a:0]"
         filters += (
-            f";{source}afade=t=out:st={fade_start:.4f}:d={audio_fade:.4f}[aoutfade]"
+            f";{source}atrim=0:{body_total:.4f},apad=pad_dur={outro_extra:.4f}[aoutpad]"
         )
-        audio_label = "[aoutfade]"
+        audio_label = "[aoutpad]"
 
     command += ["-filter_complex", filters]
     command += ["-map", "[vout]"]
@@ -621,9 +648,9 @@ def _build_command(
     command += build_ffmpeg_encode_args(encoder, preset, bitrate)
     command += ["-c:a", "aac", "-b:a", "192k", "-r", str(fps)]
 
-    # 精确截断到音频总时长（xfade 的边界误差由这里兜底）
-    total = sum(durations)
-    command += ["-t", f"{total:.4f}"]
+    # 精确截断到音频总时长（xfade 的边界误差由这里兜底）；
+    # 片尾是额外延长出来的，长度要加上那一段
+    command += ["-t", f"{total + outro_extra:.4f}"]
 
     # 实时进度到 stdout
     command += ["-progress", "pipe:1", "-nostats", "-loglevel", "error"]
@@ -715,13 +742,9 @@ def _build_filter_complex(
             cur = label
         last_label = cur
 
-    # 片尾渐黑：挂在最终画面上，字幕也一起淡（观感更整）
-    total = sum(durations)
-    tail_filters: List[str] = []
-    if outro and float(outro.get("fade") or 0.0) > 0:
-        fade = min(float(outro["fade"]), total)
-        tail_filters.append(f"fade=t=out:st={max(0.0, total - fade):.4f}:d={fade:.4f}")
-    tail = ",".join(tail_filters) + "," if tail_filters else ""
+    # 片尾画面由 render_outro_clip 渲染成独立片段接在最后（失焦 + 渐黑），
+    # 这里不再加 tpad/fade：ffmpeg 的 gblur 不接受时间变量，做不出连续对焦。
+    tail = ""
 
     # 字幕：整轨 ASS 交给 libass（滤镜链只多一个节点，与字幕条数无关）
     if ass_path:
