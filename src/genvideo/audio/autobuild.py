@@ -5,7 +5,7 @@
 
     - 文稿段落 → 时间点：``script.paragraph_beats``（段落首句在字幕里对回秒数）
     - 选素材：段落文本向量 与 素材音频向量 点积（同一 CLAP 空间，见 ``audio.embed``）
-    - 落盘：还是 ``audio/spec.py`` 的工程文件，改完 ``--audio-spec`` 直接用
+    - 落盘：还是 ``audio/spec.py`` 的工程文件，改完 ``--script`` 直接用
 
 三层声音的处理（和 LLM 模式的「克制」原则对齐）：
 
@@ -72,30 +72,89 @@ HOLD_SECONDS = HOLD_DEFAULT_SECONDS
 # 段落文本送进 CLAP 的长度上限（CLAP 文本塔有 token 上限，长段取开头足够定性）
 MAX_QUERY_CHARS = 300
 
+# 素材标签命中段落文本时的加分：CLAP 只看整体氛围，标签能补上「具体是什么声音」
+# （段落里写了「雨」，标签有「雨声」的素材就该往前排）。余弦相似度在同池内通常
+# 只差 0.02~0.05，每个命中项给 0.05 就足以改变排序；最多算 3 个，避免长标签的
+# 素材把向量判断彻底压掉。
+TAG_BONUS = 0.05
+TAG_BONUS_MAX_HITS = 3
+
 
 def _pool(units: Sequence[AudioUnit], role: str, loop_only: bool) -> List[AudioUnit]:
     """按角色取候选池；音乐与环境声只留「能循环」的（段落通常比素材长）"""
     return [unit for unit in units if unit.role == role and (not loop_only or loop_window(unit))]
 
 
+def _tag_names(unit: AudioUnit) -> Tuple[str, ...]:
+    """素材的可信标签名（没有详情时退回 tags）"""
+    details = getattr(unit, "tag_details", ()) or ()
+    names = tuple(tag.name for tag in details if tag.reliable)
+    return names or tuple(getattr(unit, "tags", ()) or ())
+
+
+def _tag_hits(unit: AudioUnit, text: Optional[str]) -> int:
+    """
+    段落文本里出现了几个该素材的标签。
+
+    先看完整包含（``雨声`` + ``雨声很大``）；中文段落很少写好标签原词，退一步看
+    首尾字（``雨声`` 在「雨打屋檐的声音」里：雨 ✓ 声 ✓）。两个字的标签用这条足够，
+    又不至于像单字匹配那样「人声」到处命中。
+    """
+    if not text:
+        return 0
+    hits = 0
+    for name in _tag_names(unit):
+        if not name:
+            continue
+        if name in text:
+            hits += 1
+        elif len(name) >= 2 and name[0] in text and name[-1] in text:
+            hits += 1
+        if hits >= TAG_BONUS_MAX_HITS:
+            break
+    return hits
+
+
 def _best_match(
-    pool: Sequence[AudioUnit], audio: AudioVectors, query
+    pool: Sequence[AudioUnit], audio: AudioVectors, query, query_text: Optional[str] = None
 ) -> Tuple[Optional[AudioUnit], float]:
-    """池内取 top-1，返回 ``(素材, 分数)``；池里没有任何向量时返回 ``(None, 0)``"""
+    """
+    池内取 top-1，返回 ``(素材, 分数)``；池里没有任何向量时返回 ``(None, 0)``。
+
+    给了 ``query_text`` 时叠加标签命中加分：向量判断的是「氛围像不像」，标签补的是
+    「具体是什么声音」，段落里写了「雨」而素材标签有「雨声」，排序就该靠前。
+    """
     by_id = {unit.unit_id: unit for unit in pool if unit.unit_id is not None}
     ids = list(by_id)
     hit_ids, scores = unit_scores(audio, query, ids)
     if not hit_ids:
         return None, 0.0
-    best = max(range(len(hit_ids)), key=lambda index: float(scores[index]))
-    return by_id[hit_ids[best]], float(scores[best])
+
+    def rank(index: int) -> float:
+        unit = by_id[hit_ids[index]]
+        return float(scores[index]) + TAG_BONUS * _tag_hits(unit, query_text)
+
+    best = max(range(len(hit_ids)), key=rank)
+    return by_id[hit_ids[best]], rank(best)
 
 
 def _best_each(
-    pool: Sequence[AudioUnit], audio: AudioVectors, queries
+    pool: Sequence[AudioUnit],
+    audio: AudioVectors,
+    queries,
+    query_texts: Optional[Sequence[str]] = None,
 ) -> List[Tuple[Optional[AudioUnit], float]]:
-    """逐段取 top-1（只用于排名，不下判断）"""
-    return [_best_match(pool, audio, query) for query in queries]
+    """逐段取 top-1（只用于排名，不下判断）；``query_texts`` 与 ``queries`` 等长"""
+    texts = list(query_texts or [])
+    return [
+        _best_match(
+            pool,
+            audio,
+            query,
+            texts[index] if index < len(texts) else None,
+        )
+        for index, query in enumerate(queries)
+    ]
 
 
 def _top_beats(
@@ -290,10 +349,24 @@ def build_embedding_project(
     music = _pool(units, ROLE_MUSIC, loop_only=True)
     music_unit, music_score = (None, 0.0)
     if music:
-        music_unit, music_score = _best_match(music, audio_vectors, _mean_query(queries))
+        music_unit, music_score = _best_match(
+            music,
+            audio_vectors,
+            _mean_query(queries),
+            "".join(str(beat.get("text") or "") for beat in beats),
+        )
 
     ambience = _pool(units, ROLE_AMBIENCE, loop_only=True)
-    ranked_ambience = _best_each(ambience, audio_vectors, queries) if ambience else []
+    ranked_ambience = (
+        _best_each(
+            ambience,
+            audio_vectors,
+            queries,
+            [str(beat.get("text") or "") for beat in beats],
+        )
+        if ambience
+        else []
+    )
     scenes = _top_beats(ranked_ambience, AMBIENCE_SCENES) if ranked_ambience else []
 
     # 留白：没有模型判断，按时间均匀插在段落边界上；独占的那一路跟着场景走
@@ -358,7 +431,12 @@ def build_embedding_project(
 
     sfx_units = _pool(units, ROLE_SFX, loop_only=False)
     if sfx_units:
-        ranked = _best_each(sfx_units, audio_vectors, queries)
+        ranked = _best_each(
+            sfx_units,
+            audio_vectors,
+            queries,
+            [str(beat.get("text") or "") for beat in beats],
+        )
         clips: List[AudioClip] = []
         for index, score in _top_beats(
             ranked, SFX_HITS, beats=placed, min_gap=SFX_MIN_GAP

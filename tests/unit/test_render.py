@@ -159,7 +159,7 @@ class TestBuildFilterComplex:
     def test_fullscreen_cover(self):
         fc = self._build([3.0], **self._fullscreen())
         assert "scale=1920:1080" in fc
-        assert "null[vout]" in fc
+        assert "null,format=yuv420p[vout]" in fc
         assert "overlay" not in fc and "alphamerge" not in fc
 
     def test_fullscreen_contain_pads_black(self):
@@ -463,3 +463,33 @@ class TestAudioPlanCommand:
 
         filters = self._filters(self._command(plan))
         assert "enable='between" not in filters
+
+class TestFadeFilters:
+    """片头淡入 / 片尾渐黑：只加在最终画面上，关闭时不出现任何 fade"""
+
+    @staticmethod
+    def _build(ass_path=None, **kwargs):
+        media = [SimpleNamespace(media_type=MediaType.IMAGE, path="/tmp/m0.png")]
+        return ffmpeg_mod._build_filter_complex(
+            [8.0], media, [1920, 1080], 24, 0.0, ass_path, None,
+            img_base=0, mask_idx=None, has_bg=False, has_mask=False,
+            hero_rect=(0, 0, 1920, 1080), **kwargs,
+        )
+
+    def test_no_fade_by_default(self):
+        fc = self._build()
+        assert "fade=" not in fc
+
+    def test_outro_fade_out(self):
+        fc = self._build(outro={"fade": 1.0, "audio_fade": 1.2})
+        assert "fade=t=out:st=7.0000:d=1.0000" in fc
+
+    def test_fade_clamped_to_total(self):
+        """淡出时长超过成片长度时按总长截断，不会出现负数起点"""
+        fc = self._build(outro={"fade": 99.0, "audio_fade": 0})
+        assert "fade=t=out:st=0.0000:d=8.0000" in fc
+
+    def test_ass_and_fade_both_present(self):
+        fc = self._build(ass_path="/tmp/a.ass", outro={"fade": 1.0, "audio_fade": 0})
+        assert "ass=filename=/tmp/a.ass" in fc
+        assert "fade=t=out" in fc

@@ -5,7 +5,10 @@
 from moviepy import ImageClip, VideoFileClip, AudioFileClip, VideoClip, concatenate_videoclips
 from moviepy.video.fx import FadeIn, FadeOut
 import os
+import sys
 import argparse
+import shutil
+import tempfile
 import time
 from typing import List, Optional
 
@@ -71,7 +74,12 @@ from genvideo.config import (
     load_config,
     merge_config,
     parse_duration,
+    parse_overrides,
     subtitle_options,
+    title_options,
+    intro_transition,
+    outro_options,
+    resolve_title,
     DEFAULT_CONFIG,
 )
 
@@ -83,6 +91,7 @@ from genvideo.render.encoder import (
     build_write_kwargs as _build_write_kwargs,
 )
 from genvideo.render.ffmpeg import render_slideshow_ffmpeg
+from genvideo.render.title_card import grab_frame, render_title_clip
 from genvideo.render.progress import FpsMeter
 
 # create_slideshow 的程序化默认值（与 config.yaml 的内置默认同源）
@@ -680,7 +689,8 @@ def create_slideshow(media_items, audio_path, output_path,
                      clip_cache_dir=DEFAULT_MEDIA_DATABASE["cache_dir"],
                      preview_dir=None, clip_fit="cover", clip_priority_videos=(),
                      audio_mode="llm", script_file=None, audio_spec_path=None,
-                     audio_llm=None, clip_llm=None, script_only=False):
+                     audio_llm=None, clip_llm=None, script_only=False,
+                     title_options=None, outro_options=None):
     """
     创建新版 MoviePy 的混合媒体轮播视频
 
@@ -797,6 +807,13 @@ def create_slideshow(media_items, audio_path, output_path,
     # 项目时间轴：旁白可以被摆到任意位置，留白与无人声区间各自成格。
     project = None
     project_total = audio_duration
+    # 片头状态：database 分支里填充；其它模式没有片头（画面直接轮播）
+    intro_seconds = 0.0
+    intro_join = 0.0
+    title_item = None
+    title_clip_options = None
+    intro_dir = None
+
     if media_type == "database":
         # 模型编排要读字幕把「原文摘句」定位成秒；没有字幕就只能整段留白
         audio_cues = subtitle_cues
@@ -820,9 +837,45 @@ def create_slideshow(media_items, audio_path, output_path,
             out_path=script_file,
             db_path=clip_db,
         )
+        # ---- 片头：独立标题卡，独占 intro_seconds ----
+        # 先把图渲出来再平移时间轴：渲染失败就不加片头，不能留下「音频后移了、
+        # 画面没跟上」的半成品状态。此时还不知道第一镜是哪一段，先用纯色底占位，
+        # 选片之后再用真实画面重画一次（见下方 intro 背景补图）。
+        card_text = ""
+        if title_options and title_options.get("enabled"):
+            card_text = str(title_options.get("text") or "").strip()
+            card_duration = float(title_options.get("duration") or 0.0)
+            if card_text and card_duration > 0:
+                # 片尾多留 intro_join 秒静止画面，供与正片做交叉淡化
+                intro_join = intro_transition(title_options, card_duration)
+                try:
+                    intro_dir = tempfile.mkdtemp(prefix="genvideo-intro-")
+                    title_clip_options = dict(title_options)
+                    title_clip_options["duration"] = card_duration
+                    title_clip_options["fade_out"] = intro_join
+                    title_clip_options.pop("background_image", None)
+                    card_path = render_title_clip(
+                        card_text,
+                        stage_size,
+                        title_clip_options,
+                        os.path.join(intro_dir, "title.mp4"),
+                        fps=fps,
+                    )
+                except Exception as error:  # noqa: BLE001 - 片头失败不该阻断出片
+                    card_path = None
+                    print(f"警告: 片头标题卡生成失败（{error}），本次不显示片头")
+                if card_path:
+                    title_item = MediaItem(
+                        path=card_path, media_type=MediaType.VIDEO, name="片头标题"
+                    )
+                    intro_seconds = card_duration
+                    project.with_intro(intro_seconds)
+                    print(f"片头 {intro_seconds:.2f}s（标题：{card_text}）")
+
         project_total = project.resolved_duration()
         if duration_limit is not None:
-            project_total = min(project_total, duration_limit)
+            # --duration 只截到正文长度：片头是额外加的一段，不该吃掉它
+            project_total = min(project_total - intro_seconds, duration_limit) + intro_seconds
         switch_points = project_cells(project, switch_points, project_total)
         print(
             f"项目时间轴: 总长 {project_total:.2f}s（旁白 {narration_length:.2f}s）"
@@ -859,8 +912,10 @@ def create_slideshow(media_items, audio_path, output_path,
         # 字幕跟着旁白挪到项目时间轴（旁白整段在 0 时就是原样，不会变）
         subtitle_cues = shift_cues(project, subtitle_cues, project_total)
         _t_clip = time.time()
-        media_items, render_points, render_transitions = _build_clip_media_items(
-            change_points,
+        # 片头那一格已经被标题卡占用：正文从 intro 之后开始选片
+        body_points = change_points[1:] if title_item else change_points
+        body_items, body_points_out, body_transitions = _build_clip_media_items(
+            body_points,
             subtitle_cues,
             clip_db,
             clip_model,
@@ -876,6 +931,32 @@ def create_slideshow(media_items, audio_path, output_path,
             llm_config=clip_llm,
             script_text=script_text,
         )
+        # 片头底色：从正文第一镜抽一帧压暗做底，避免开场是纯黑屏
+        if title_item and (title_options or {}).get("background_mode") != "color":
+            # 取正文第一镜的**首帧**：片头收到清晰后与它几乎一致，
+            # 交叉淡化时只有标题在淡出，画面不跳
+            frame = grab_frame(body_items[0].path, at=0.0) if body_items else None
+            if frame is not None:
+                options = dict(title_clip_options)
+                options["background_image"] = frame
+                render_title_clip(card_text, stage_size, options, title_item.path, fps=fps)
+
+        if title_item:
+            # 片头 → 正文用交叉淡化（xfade）衔接：标题画面渐隐、第一镜渐显，
+            # 不会「硬切」一下跳过去。超过片头 60% 就没法看清标题了，所以截断。
+            body_joins = list(body_transitions or [])
+            if len(body_joins) < len(body_points_out) - 1:
+                body_joins += [0.0] * (len(body_points_out) - 1 - len(body_joins))
+            # render_points 与 media_items 必须同时前置，否则第一格会错位
+            media_items = [title_item] + list(body_items)
+            render_points = [0.0] + list(body_points_out)
+            render_transitions = [intro_join] + body_joins
+            if intro_join > 0:
+                print(f"片头过渡: {intro_join:.2f}s 交叉淡化")
+        else:
+            media_items = body_items
+            render_points = body_points_out
+            render_transitions = body_transitions
         print(f"[计时] 切片截取: {time.time() - _t_clip:.1f}s")
 
         # 音频层：多轨工程编译成混音计划（旁白 / 音乐 / 环境声 / 音效 / 转场）
@@ -925,9 +1006,17 @@ def create_slideshow(media_items, audio_path, output_path,
             bitrate=bitrate,
             layout_name=layout_name,
             layout_options=layout_options,
+            outro=outro_options,
         )
+        if outro_options:
+            print(
+                f"片尾: {outro_options['fade']:.1f}s 画面渐黑"
+                f" + {outro_options['audio_fade']:.1f}s 音频淡出"
+            )
         print(f"[计时] 渲染: {time.time() - _t_render:.1f}s")
         print(f"视频生成成功: {output_path}")
+        if intro_dir:
+            shutil.rmtree(intro_dir, ignore_errors=True)
         return
 
     clips = []
@@ -1017,14 +1106,55 @@ def create_slideshow(media_items, audio_path, output_path,
     print(f"视频生成成功: {output_path}")
 
 
+def _parse_bool(value):
+    """命令行布尔值：true/false、1/0、yes/no、on/off"""
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"需要布尔值 true/false，收到 `{value}`")
+
+
+def _extract_overrides(argv):
+    """
+    先摘出 ``--set``，返回 ``(覆盖字典, 剩余参数)``。
+
+    `--set` 改的是**其它参数的默认值**，所以必须比主解析器先跑：先用一个只认
+    `--set` 的解析器拆一次 argv，剩下的原样交给主解析器（顺序不变）。
+    """
+    raw = list(sys.argv[1:] if argv is None else argv)
+    probe = argparse.ArgumentParser(add_help=False)
+    probe.add_argument("--set", dest="items", action="append", default=[])
+    known, rest = probe.parse_known_args(raw)
+    if not known.items:
+        return {}, raw
+    try:
+        return parse_overrides(known.items), rest
+    except ValueError as exc:
+        print(f"错误: {exc}")
+        raise SystemExit(1)
+
+
 def main(argv=None):
     """CLI 入口：解析参数并生成视频（供 ``genvideo`` 命令与 ``python -m genvideo`` 调用）。"""
-    # config.yaml 提供默认值；命令行参数可覆盖（优先级：命令行 > config.yaml > 内置默认）
+    # config.yaml 提供默认值；命令行参数可覆盖（优先级：命令行 > --set > config.yaml > 内置默认）
     try:
         CFG = load_config()
     except RuntimeError as exc:
         print(f"错误: {exc}")
         raise SystemExit(1)
+
+    # --set 要先于其它参数解析：它改的是「其它参数的默认值」。
+    # 先用一个只认 --set 的解析器把 argv 拆一次，剩下的再交给主解析器。
+    overrides, argv = _extract_overrides(argv)
+    if overrides:
+        try:
+            CFG = merge_config(CFG, overrides)
+        except Exception as exc:  # noqa: BLE001 - 覆盖值不合法要给出可读提示
+            print(f"错误: --set 覆盖失败（{exc}）")
+            raise SystemExit(1)
+
     media_cfg, sub_cfg = CFG["media"], CFG["subtitle"]
 
     parser = argparse.ArgumentParser(
@@ -1046,7 +1176,10 @@ def main(argv=None):
   python generate.py --output my_video.mp4 --fps 30
 
   # 禁用动画
-  python generate.py --no-animation
+  python generate.py --animation false
+
+  # 覆盖 config.yaml 里的任意配置
+  python generate.py --set title.duration=1.2 --set subtitle.size=0.03
 
   # 查看所有可用尺寸预设
   python generate.py --list-sizes
@@ -1073,13 +1206,16 @@ def main(argv=None):
     parser.add_argument('--duration', default=CFG["duration"],
                         help='输出时长，可精确到毫秒：180 | 180.5 | 180s | 3m | 3:00 | 00:03:00.250'
                              f' (config.yaml: duration = {CFG["duration"]})')
+    parser.add_argument('--set', metavar='KEY=VALUE', action='append', default=[],
+                        help='覆盖 config.yaml 的任意配置（多级用点号，可重复）：'
+                             '--set title.duration=0.6 --set outro.fade=0.8；'
+                             '显式参数（如 --duration）优先于 --set')
     parser.add_argument('--transition', '-t', type=float, default=float(CFG["transition"]),
                         help=f'过渡效果时长（秒） (config.yaml: {CFG["transition"]})')
-    parser.add_argument('--animation', dest='animation', action='store_true',
-                        default=bool(CFG["animation"]),
-                        help='为图片启用随机缩放/平移动画（会降低编码速度）')
-    parser.add_argument('--no-animation', dest='animation', action='store_false',
-                        help='不启用动画效果')
+    parser.add_argument('--animation', dest='animation', type=_parse_bool,
+                        metavar='true|false', default=bool(CFG["animation"]),
+                        help='为图片启用随机缩放/平移动画（会降低编码速度）'
+                             f' (config.yaml: animation = {str(bool(CFG["animation"])).lower()})')
     parser.add_argument('--layout', default=CFG["layout"],
                         help='画面布局组件：fullscreen | card | hero'
                              f' (config.yaml: layout = {CFG["layout"]})')
@@ -1096,17 +1232,17 @@ def main(argv=None):
                              f' (config.yaml: backend = {CFG.get("backend", "frame")})')
     parser.add_argument('--preview', action='store_true',
                         help='只做选片与广告过滤，输出预览（output/preview/index.html + clips_preview.mp4），不渲染成片')
-    parser.add_argument('--script-only', action='store_true',
+    parser.add_argument('--gen-script', dest='gen_script', action='store_true',
                         help='只编排：写出编排脚本后退出，不选片、不渲染'
-                             '（配合 --audio-spec 使用：先 --script-only 出文件，改完再 --audio-spec 渲染）')
-    parser.add_argument('--audio-spec', default=None,
-                        help='第二步：直接用一个现成的音频工程文件（YAML/JSON）渲染，不再编排'
-                             '（配合 --script-only：先出文件、改完再用它渲染）')
+                             '（配合 --script 使用：先 --gen-script 出文件，改完再 --script 渲染）')
+    parser.add_argument('--script', dest='script_path', default=None,
+                        help='第二步：直接用一个现成的编排脚本（YAML/JSON）渲染，不再编排'
+                             '（配合 --gen-script：先出文件、改完再用它渲染）')
     parser.add_argument('--subtitles', dest='subtitles', default=sub_cfg["path"],
                         help='字幕文件路径 (默认: 自动查找与音频同名的 .srt)')
-    parser.add_argument('--no-subtitles', dest='subtitles_enabled', action='store_false',
-                        default=bool(sub_cfg["enabled"]),
-                        help='不叠加字幕（覆盖 config.yaml 的 subtitle.enabled）')
+    parser.add_argument('--subtitles-enabled', dest='subtitles_enabled', type=_parse_bool,
+                        metavar='true|false', default=bool(sub_cfg["enabled"]),
+                        help='是否叠加字幕（覆盖 config.yaml 的 subtitle.enabled）')
     parser.add_argument('--subtitle-font', default=sub_cfg["font"],
                         help='字幕字体文件路径 (默认: 自动选择系统中文字体)')
     parser.add_argument('--subtitle-size', type=float, default=sub_cfg["size"],
@@ -1217,22 +1353,22 @@ def main(argv=None):
         raise SystemExit(1)
 
     # 音频工程：模式同 MODE，产物是编排的工程文件
-    AUDIO_SPEC_PATH = args.audio_spec
+    AUDIO_SPEC_PATH = args.script_path
     SCRIPT_FILE = CFG.get("script") or "output/script.yaml"
 
-    # 只编排：两步流程的第一步（出工程文件，改完再用 --audio-spec 渲染）
-    if args.script_only:
+    # 只编排：两步流程的第一步（出工程文件，改完再用 --script 渲染）
+    if args.gen_script:
         if MEDIA_TYPE != "database":
-            print("错误: --script-only 需要 media.type=database（dir 模式没有编排产物）")
+            print("错误: --gen-script 需要 media.type=database（dir 模式没有编排产物）")
             raise SystemExit(1)
-        if args.audio_spec:
+        if args.script_path:
             print(
-                "错误: --script-only 负责编排并写工程文件，--audio-spec 负责直接用现成工程渲染，"
+                "错误: --gen-script 负责编排并写工程文件，--script 负责直接用现成工程渲染，"
                 "二者不能同时用"
             )
             raise SystemExit(1)
         if args.preview:
-            print("错误: --script-only 只写工程文件，不与 --preview 同用")
+            print("错误: --gen-script 只写工程文件，不与 --preview 同用")
             raise SystemExit(1)
 
     # 大模型接口（音频编排与选片共用）
@@ -1300,15 +1436,20 @@ def main(argv=None):
         bottom_ratio=args.subtitle_bottom,
     )
 
+    # 片头标题卡 / 片尾淡出：config.yaml 的 title / outro
+    TITLE_OPTIONS = title_options(CFG, AUDIO_PATH)
+    OUTRO_OPTIONS = outro_options(CFG)
+
     # 画面布局组件：config.yaml 的 layout 选择，命令行可覆盖
     LAYOUT_NAME = args.layout or CFG.get("layout", "fullscreen")
     if get_layout(LAYOUT_NAME) is None:
         print(f"错误: 未知布局 `{LAYOUT_NAME}`（可用: {', '.join(list_layouts())}）")
         raise SystemExit(1)
     LAYOUT_OPTIONS = dict(CFG.get("layouts", {}).get(LAYOUT_NAME, {}) or {})
-    # card / hero 布局的标题：未显式配置时，自动用音频文件名（去扩展名）
-    if LAYOUT_NAME in ("card", "hero") and not LAYOUT_OPTIONS.get("title"):
-        LAYOUT_OPTIONS["title"] = os.path.splitext(os.path.basename(AUDIO_PATH))[0]
+    # 全片统一标题：布局自己的 title 缺省时补上默认值（标题卡也用它），
+    # 所以只有 `title.text` 一处需要维护。
+    if not LAYOUT_OPTIONS.get("title"):
+        LAYOUT_OPTIONS["title"] = resolve_title(CFG, AUDIO_PATH)
 
     # 画面填充方式：fullscreen 与切片背景共用一个值（切片固定按 fullscreen 渲染）
     try:
@@ -1420,6 +1561,8 @@ def main(argv=None):
         random_animation=random_animation,
         subtitle_path=SUBTITLE_PATH,
         subtitle_options=SUBTITLE_OPTIONS,
+        title_options=TITLE_OPTIONS,
+        outro_options=OUTRO_OPTIONS,
         layout_name=LAYOUT_NAME,
         layout_options=LAYOUT_OPTIONS,
         encoder=ENCODER,
@@ -1441,7 +1584,7 @@ def main(argv=None):
         audio_spec_path=AUDIO_SPEC_PATH,
         audio_llm=AUDIO_LLM_CFG,
         clip_llm=CLIP_LLM,
-        script_only=args.script_only,
+        script_only=args.gen_script,
         **SWITCH_OPTIONS,
     )
 
@@ -1451,11 +1594,11 @@ def main(argv=None):
     seconds = elapsed_time % 60
 
     print("=" * 60)
-    if args.script_only:
+    if args.gen_script:
         print("✓ 编排脚本已生成")
         print(f"  总耗时: {minutes} 分 {seconds:.2f} 秒")
         print(f"  工程文件: {SCRIPT_FILE}")
-        print(f"  下一步: python -m genvideo --audio-spec {SCRIPT_FILE}")
+        print(f"  下一步: python -m genvideo --script {SCRIPT_FILE}")
     elif PREVIEW_DIR:
         print(f"✓ 预览生成完成！")
         print(f"  总耗时: {minutes} 分 {seconds:.2f} 秒")

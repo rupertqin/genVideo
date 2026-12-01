@@ -425,3 +425,162 @@ class TestSubtitleOptions:
             "max_width_ratio", "line_spacing", "stroke_width", "strip_punct",
             "text_color", "box_color",
         }
+
+class TestTitleAndOutro:
+    """片头标题的统一回退链与片尾参数"""
+
+    def test_text_wins(self):
+        from genvideo.config import resolve_title
+
+        assert resolve_title({"title": {"text": "刻奇与幻想"}}, "第14集.m4a") == "刻奇与幻想"
+
+    def test_layout_title_does_not_override_default(self):
+        """默认标题只认 title.text / media.title / 文件名，不读布局自己的 title
+
+        布局的 title 是「被填充的一方」：它缺省时用默认标题，而不是反过来污染默认值，
+        否则 card 空着会莫名其妙显示 hero 的标题。
+        """
+        from genvideo.config import resolve_title
+
+        cfg = {"title": {"text": None}, "layouts": {"card": {"title": "卡片标题"}}}
+        assert resolve_title(cfg, "") == ""
+        assert resolve_title(cfg, "第14集.m4a") == "第14集"
+
+    def test_media_title_fallback(self):
+        from genvideo.config import resolve_title
+
+        cfg = {"title": {"text": None}, "media": {"title": "媒体标题"}}
+        assert resolve_title(cfg, "第14集.m4a") == "媒体标题"
+
+    def test_audio_filename_fallback(self):
+        from genvideo.config import resolve_title
+
+        assert resolve_title({"title": {"text": None}}, "assets/audio/第14集.m4a") == "第14集"
+
+    def test_generic_audio_name_skipped(self):
+        """audio.m4a 这种通用名不该当标题"""
+        from genvideo.config import resolve_title
+
+        assert resolve_title({}, "assets/audio/audio.m4a", "工程名") == "工程名"
+        assert resolve_title({}, "assets/audio/narration.m4a") == ""
+
+    def test_title_options_are_normalised(self):
+        from genvideo.config import title_options
+
+        options = title_options({"title": {"size": 0.1, "duration": 0.6}}, "x.m4a")
+        assert options["enabled"] is True
+        assert options["font_size"] == 0.1
+        assert options["duration"] == 0.6
+        assert options["color"][:3] == (255, 255, 255)
+
+    def test_intro_transition_default(self):
+        from genvideo.config import intro_transition
+
+        assert intro_transition({"fade_out": 0.3}, 0.8) == pytest.approx(0.3)
+
+    def test_intro_transition_capped_at_60_percent(self):
+        """转场不能吃掉整段片头，否则标题刚出现就在淡出"""
+        from genvideo.config import intro_transition
+
+        assert intro_transition({"fade_out": 5.0}, 0.8) == pytest.approx(0.48)
+
+    def test_intro_transition_disabled(self):
+        from genvideo.config import intro_transition
+
+        assert intro_transition({"fade_out": 0}, 0.8) == 0.0
+        assert intro_transition({"fade_out": 0.3}, 0.0) == 0.0
+
+    def test_outro_defaults(self):
+        from genvideo.config import outro_options
+
+        result = outro_options({})
+        assert result == {"fade": 1.0, "audio_fade": 1.2}
+
+    def test_outro_disabled_returns_none(self):
+        from genvideo.config import outro_options
+
+        assert outro_options({"outro": {"enabled": False}}) is None
+
+    def test_outro_all_zero_returns_none(self):
+        from genvideo.config import outro_options
+
+        assert outro_options({"outro": {"fade": 0, "audio_fade": 0}}) is None
+
+    def test_outro_audio_follows_video_when_null(self):
+        from genvideo.config import outro_options
+
+        assert outro_options({"outro": {"fade": 0.8, "audio_fade": None}}) == {
+            "fade": 0.8,
+            "audio_fade": 0.8,
+        }
+
+class TestParseOverrides:
+    """--set 通用覆盖解析"""
+
+    def test_single_level(self):
+        from genvideo.config import parse_overrides
+
+        assert parse_overrides(["duration=30"]) == {"duration": 30}
+
+    def test_nested_paths(self):
+        from genvideo.config import parse_overrides
+
+        result = parse_overrides(["title.duration=0.6", "subtitle.size=0.03"])
+        assert result == {"title": {"duration": 0.6}, "subtitle": {"size": 0.03}}
+
+    def test_value_types(self):
+        from genvideo.config import parse_overrides
+
+        result = parse_overrides(
+            ["outro.enabled=false", "title.duration=1.2", "title.text=标题"]
+        )
+        assert result["outro"]["enabled"] is False
+        assert result["title"]["duration"] == pytest.approx(1.2)
+        assert result["title"]["text"] == "标题"
+
+    def test_color_kept_as_string(self):
+        """yaml 会把 #FFFFFF 当注释解析成 None，这里要按原文当字符串"""
+        from genvideo.config import parse_overrides
+
+        assert parse_overrides(["subtitle.text_color=#FF0000"]) == {
+            "subtitle": {"text_color": "#FF0000"}
+        }
+
+    def test_unknown_key_reports_siblings(self):
+        from genvideo.config import parse_overrides
+
+        with pytest.raises(ValueError) as error:
+            parse_overrides(["title.duratoin=1"])
+        message = str(error.value)
+        assert "title.duratoin" in message
+        assert "duration" in message  # 提示这一层可用的键
+
+    def test_missing_equals(self):
+        from genvideo.config import parse_overrides
+
+        with pytest.raises(ValueError):
+            parse_overrides(["title.duration"])
+
+    def test_empty_items(self):
+        from genvideo.config import parse_overrides
+
+        assert parse_overrides([]) == {}
+        assert parse_overrides(None) == {}
+
+
+class TestParseBool:
+    def test_accepts_common_forms(self):
+        from genvideo.generate import _parse_bool
+
+        for value in ("true", "TRUE", "1", "yes", "on"):
+            assert _parse_bool(value) is True
+        for value in ("false", "False", "0", "no", "off"):
+            assert _parse_bool(value) is False
+
+    def test_rejects_garbage(self):
+        import argparse
+
+        from genvideo.generate import _parse_bool
+
+        with pytest.raises(argparse.ArgumentTypeError):
+            _parse_bool("maybe")

@@ -12,7 +12,7 @@
 把摘句对回字幕时间就得到了准确的秒数。
 
 产出的就是工程文件本身（``output/script.yaml``）：想改就改它，
-之后 ``--audio-spec`` 会直接用这份文件渲染，不再重新编排。
+之后 ``--script`` 会直接用这份文件渲染，不再重新编排。
 """
 from __future__ import annotations
 
@@ -85,13 +85,24 @@ TRANSITION_HINTS = ("whoosh", "woosh", "swish", "swoosh", "transition", "riser",
 # 中性转场：只有风声 / 气流类不抢戏。鼓点、riser、喜剧音效即使压低也会盖住朗读，
 # 而且与文稿内容没有任何关系（实测 llm 模式曾全片复用同一条喜剧鼓点）
 NEUTRAL_TRANSITION_HINTS = ("whoosh", "woosh", "swish", "swoosh", "air", "sweep")
+# 素材库把「呼啸 / 风声 / 气流」判成事件或来源标签时，比文件名更可靠
+NEUTRAL_TRANSITION_TAGS = ("呼啸", "风声", "气流", "空气", "转场")
 
 # 两处转场至少隔开这么多秒，否则连着两下 whoosh 反而更突兀
 TRANSITION_MIN_GAP = 10.0
 
 
 def _is_neutral_transition(unit: AudioUnit) -> bool:
-    """名字里带 whoosh / air / sweep 这类无情绪字样的才算中性转场"""
+    """
+    中性转场：没有情绪色彩的气流声。
+
+    先看素材库标签（``事件·呼啸`` / ``来源·风声``），再看文件名里的
+    whoosh / air / sweep；鼓点、riser、喜剧音效两类都不沾，一律排除。
+    """
+    labels = [tag.name for tag in (unit.tag_details or ()) if tag.reliable]
+    for label in labels or list(unit.tags):
+        if any(hint in label for hint in NEUTRAL_TRANSITION_TAGS):
+            return True
     name = unit.name.lower()
     return any(hint in name for hint in NEUTRAL_TRANSITION_HINTS)
 
@@ -243,8 +254,30 @@ def loop_eligible(unit: AudioUnit) -> bool:
     return loop_window(unit) is not None
 
 
-MAX_CATALOG_TAGS = 3
-MAX_CATALOG_DESCRIPTION = 40
+MAX_CATALOG_TAGS = 5
+# 描述里剥掉技术参数后，最多补充多少个语义词（标签已覆盖的不再重复）
+MAX_EXTRA_WORDS = 6
+
+# 素材库的描述以技术参数为主：``时长 15.0s / 44.1kHz / 2声道 / 响度 -30.5 dBFS /
+# 峰值 -4.4 dBFS / 静音 0% / 淡入 0.1s / 谱质心 2670Hz / 风格：雨声、雷声``。
+# 清单里已经单独列了时长和响度，这些字段再念一遍只会把真正的语义挤掉。
+DESCRIPTION_NOISE = (
+    "时长",
+    "kHz",
+    "声道",
+    "响度",
+    "峰值",
+    "静音",
+    "淡入",
+    "淡出",
+    "谱质心",
+    "谱滚降",
+    "过零",
+    "比特率",
+    "采样",
+    "BPM",
+    "RMS",
+)
 
 
 def _catalog_facts(unit: AudioUnit) -> str:
@@ -265,9 +298,69 @@ def _catalog_facts(unit: AudioUnit) -> str:
         window = loop_window(unit)
         if window is not None:
             facts.append(f"可循环 {window[1]:.1f}s")
-    if unit.tags:
-        facts.append("标签 " + "/".join(list(unit.tags)[:MAX_CATALOG_TAGS]))
+    labels = _tag_summary(unit)
+    if labels:
+        facts.append(labels)
     return " | ".join(facts)
+
+
+def semantic_description(text: str) -> str:
+    """
+    从素材库的技术化描述里取出语义部分。
+
+    ``时长 15.0s / 44.1kHz / … / 谱质心 877Hz / 风格：钢琴、合唱、古典``
+    → ``钢琴、合唱、古典``。没有「风格：」标记时按 ``/`` 切段、丢掉含技术参数的段
+    （自由文本描述会整段保留）。
+    """
+    raw = (text or "").strip().replace("\n", " ")
+    if not raw:
+        return ""
+    for sep in ("风格：", "风格:"):
+        if sep in raw:
+            return raw.split(sep, 1)[1].strip(" /、，,")
+    parts = [part.strip() for part in raw.split("/")]
+    kept = [part for part in parts if part and not any(k in part for k in DESCRIPTION_NOISE)]
+    return "、".join(kept)
+
+
+def _description_extra(unit: AudioUnit) -> str:
+    """描述里标签还没说到的语义词（避免同一件事说两遍）"""
+    text = semantic_description(unit.description)
+    if not text:
+        return ""
+    labels = {tag.name for tag in (unit.tag_details or ()) if tag.reliable} or set(unit.tags)
+    words = [word.strip() for word in re.split(r"[、，,/]+", text) if word.strip()]
+    extra = [word for word in words if word not in labels]
+    return "、".join(extra[:MAX_EXTRA_WORDS])
+
+
+def catalog_line(unit: AudioUnit) -> str:
+    """素材清单的一行：``#编号 | 时长/响度/标签 | 文件名（描述补充）``"""
+    extra = _description_extra(unit)
+    detail = unit.name + (f"（{extra}）" if extra else "")
+    return f"  #{unit.audio_id} | {_catalog_facts(unit)} | {detail}"
+
+
+def _tag_summary(unit: AudioUnit) -> str:
+    """
+    把标签压成一行给模型看：``标签 来源·雨声、事件·滴水``。
+
+    素材库按维度独立判定，``uncertain`` 是「维度内前两名太近」的可疑标签——
+    当成事实告诉模型会让它把噪声当特征（例如把雨声说成雷声），所以只放
+    confirmed / detected。维度名一起给，模型才知道「钢琴」是乐器、「沉思」是情绪。
+    """
+    details = [tag for tag in (unit.tag_details or ()) if tag.reliable]
+    if not details:
+        return ""
+    # 同一维度合并：来源·雨声/雷声 比 来源·雨声、来源·雷声 省字也更好读
+    grouped: Dict[str, List[str]] = {}
+    for tag in details[:MAX_CATALOG_TAGS]:
+        grouped.setdefault(tag.category, []).append(tag.name)
+    parts = [
+        f"{category}·{'/'.join(names)}" if category else "/".join(names)
+        for category, names in grouped.items()
+    ]
+    return "标签 " + "、".join(parts)
 
 
 def _catalog(units: Sequence[AudioUnit]) -> str:
@@ -287,15 +380,7 @@ def _catalog(units: Sequence[AudioUnit]) -> str:
             continue
         lines.append(f"【{title}】")
         for unit in items:
-            description = (unit.description or "").strip().replace("\n", " ")
-            if len(description) > MAX_CATALOG_DESCRIPTION:
-                description = description[:MAX_CATALOG_DESCRIPTION] + "…"
-            detail = f"{unit.name}"
-            if description and description != unit.name:
-                detail += f"（{description}）"
-            lines.append(
-                f"  #{unit.audio_id} | {_catalog_facts(unit)} | {detail}"
-            )
+            lines.append(catalog_line(unit))
         lines.append("")
     return "\n".join(lines).strip()
 

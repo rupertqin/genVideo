@@ -100,7 +100,7 @@ python -m genvideo
 python -m genvideo --output my_video.mp4 --size HD_720P
 
 # 禁用动画效果
-python -m genvideo --no-animation
+python -m genvideo --animation false
 
 # 查看所有可用尺寸
 python -m genvideo --list-sizes
@@ -112,15 +112,15 @@ python -m genvideo --list-sizes
 
 ```bash
 # 第一步：只编排，写出工程文件（不选片、不渲染；llm 模式只花一次模型调用）
-python -m genvideo --script-only
+python -m genvideo --gen-script
 
 # 手改 output/script.yaml（增删轨道、调增益、换素材、改起止）后
 
 # 第二步：按这份工程渲染，不再重新编排
-python -m genvideo --audio-spec output/script.yaml
+python -m genvideo --script output/script.yaml
 ```
 
-`--script-only` 是「生产工程文件」，`--audio-spec` 是「消费工程文件」，两者互斥；`--script-only`
+`--gen-script` 是「生产工程文件」，`--script` 是「消费工程文件」，两者互斥；`--gen-script`
 也不与 `--preview` 同用（那个会先跑完选片）。
 
 ## 📖 详细使用说明
@@ -190,10 +190,10 @@ python -m genvideo --size TEST_SMALL       # 480x360
 
 ```bash
 # 为每张图片启用随机缩放/平移动画（Ken Burns 效果）
-python -m genvideo --animation
+python -m genvideo --animation true
 
-# 不启用动画（默认行为，保留用于兼容）
-python -m genvideo --no-animation
+# 显式关闭（等价于 config.yaml 里 animation: false）
+python -m genvideo --animation false
 
 # 调整过渡效果时长
 python -m genvideo --transition 0.5        # 0.5秒过渡
@@ -247,7 +247,7 @@ python -m genvideo --media ./media
 #### 字幕叠加（硬字幕）
 
 默认会自动查找与音频同名的字幕文件（如 `audio.wav` → `audio.srt`）并烧录到画面上；
-无需字幕时加 `--no-subtitles` 关闭。
+无需字幕时加 `--subtitles-enabled false` 关闭。
 
 ```bash
 # 自动查找并叠加同名字幕
@@ -257,7 +257,7 @@ python -m genvideo
 python -m genvideo --subtitles ./speech.srt
 
 # 关闭字幕
-python -m genvideo --no-subtitles
+python -m genvideo --subtitles-enabled false
 
 # 调整字幕样式
 python -m genvideo --subtitle-size 0.052       # 字号：占视频高度的比例（推荐）；写 40 则按像素
@@ -270,6 +270,63 @@ python -m genvideo --subtitle-font /path/to/font.ttf   # 指定字体（默认�
 （720P → 1080P → 4K、横竖屏切换）时字幕会等比缩放，不会变小或变大。阴影
 `stroke_width` 同理：`0~1` 是字号的比例（默认 `0.055` ≈ 3px），`>1` 是像素。
 旧配置里的 `size: 40` / `stroke_width: 3` 仍按像素生效，不会被误解。
+
+##### 字幕字体（`subtitle.font`）
+
+`font: null` 时按 `FONT_CANDIDATES` 取系统上第一个可用的中文字体（本机是冬青黑体简体）。
+显式指定支持五种写法，**都不区分大小写**：
+
+```yaml
+font: /System/Library/Fonts/Hiragino Sans GB.ttc    # 绝对路径
+font: assets/fonts/SourceHanSansSC-Regular.otf      # 相对路径（相对运行目录）
+font: Hiragino Sans GB.ttc                          # 文件名
+font: Hiragino Sans GB                              # 字体名（family）
+font: Hiragino Sans GB W6                           # 字体名 + 字重
+font: /System/Library/Fonts/Supplemental/Songti.ttc#6   # 路径 + face 序号
+```
+
+只写「文件名 / 字体名」时，会在 `FONT_SEARCH_DIRS` 里找：`/System/Library/Fonts`、
+`/System/Library/Fonts/Supplemental`、`/Library/Fonts`、`~/Library/Fonts`、
+`/usr/share/fonts`、`/usr/local/share/fonts`、`C:/Windows/Fonts`，再加上 macOS
+「系统设置 → 字体」里下载的字体目录 `/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData`
+（报隶书 `Baoli SC`、翩翩体 `Hanzipen SC`、娃娃体 `Wawati SC` 这类只在这里）。
+
+如果这个名字在两个地方都找不到，**不会**回退 `Sans`：纯字体名会原样交给 libass 的字体
+提供者（macOS 走 coretext，能命中系统已注册的字体）；只有写的是**路径**且文件不存在时
+才告警并回退 `Sans`——那种情况多半是路径拼错了。
+索引会枚举 `.ttc` 里的**每个 face**（不只第 0 个），所以 `Heiti SC Medium`、
+`Songti SC Regular` 都能命中。名字解析不到时会打印警告并回退 `Sans`，不会静默变字体。
+
+macOS 上实测可用的中文字体（`font` 可以直接写 family 名）：
+
+| family | 字重（face 序号） | 文件 |
+|---|---|---|
+| `Hiragino Sans GB` | W3 `#0`、W6 `#2` | `/System/Library/Fonts/Hiragino Sans GB.ttc` |
+| `Heiti SC` | Light `#1`、Medium `#1` | `STHeiti Light.ttc` / `STHeiti Medium.ttc` |
+| `Songti SC` | Regular `#6`、Bold `#1`、Black `#0`、Light `#3` | `Supplemental/Songti.ttc` |
+| `STSong` | Regular `#4` | 同上 |
+| `LXGW WenKai Medium`（霞鹜文楷） | Regular `#0` | `~/Library/Fonts/LXGWWenKai-Medium.ttf` |
+
+**字重怎么生效**（容易踩坑）：libass 只按 **family 名**找字体，不认 face 序号，所以
+「解析到 `#6`」还不够。实际做法分两种：
+
+- **粗体字重**（`Bold` / `Black` / `Heavy` / `W6`~`W9`）→ ASS 的 `Style` 里写 `Bold=-1`，
+  libass 会以 weight 700 请求，coretext / fontconfig 因此挑中半粗或粗体那一档；
+- **非粗体但非 Regular 的字重**（`Medium` / `Light`）→ `Fontname` 写「family + 字重」整名
+  （`Heiti SC Medium`），coretext 能精确命中；只写 family 时，索引优先取 Regular，
+  没有 Regular 才退到 Medium（例如 `Heiti SC` → Medium，不会莫名其妙变成 Light）。
+
+只写 family（如 `Songti SC`）现在拿到的是 **Regular**，而不是 `Songti.ttc` 里的第 0 个
+`Songti SC Black`——索引按「Regular > Medium > 其它」排序后才登记 family 键。**写文件名
+（`Songti.ttc`）同样取 Regular**，不会因为「文件里第 0 个 face 是 Black」就变粗。
+
+所有名字匹配都**不区分大小写**：`Songti SC` / `songti sc` / `SONGTI.TTC` 解析到同一个 face。
+只有「绝对/相对路径」这一种写法受文件系统影响——macOS 的 APFS 默认不区分大小写，Linux 区分，
+路径拼错大小写在 Linux 上会真的找不到文件（此时会告警并回退 `Sans`）。
+
+逐帧后端（`frame`）直接按 face 序号取字重，比 ASS 更精确；因此 `--renderer frame`
+和 `--renderer ffmpeg` 在同一份配置下字形一致。命令行临时覆盖同理：
+`--subtitle-font "Hiragino Sans GB W6"`。
 
 实现说明：
 
@@ -468,7 +525,7 @@ def test_generate_video_workflow():
 
 ```yaml
 mode: llm                # 编排模式（选片 + 音频共用）：llm（模型编排）| embedding（向量 + 启发式）
-script: output/script.yaml  # 编排产物（当前承载声音轨道），--audio-spec 直接消费它
+script: output/script.yaml  # 编排产物（当前承载声音轨道），--script 直接消费它
 size: HD_720P            # 尺寸预设或 "1280x720"
 fps: 24                  # 帧率（总帧数 = 时长 x fps，直接影响耗时）
 duration: null           # 输出时长；null = 用完整音频（写法见下）
@@ -532,7 +589,7 @@ subtitle:
   box_alpha: 180
 ```
 
-命令行仍可临时覆盖其中几项（`--subtitle-size` / `--subtitle-font` / `--subtitle-bottom` / `--no-subtitles`）：
+命令行仍可临时覆盖其中几项（`--subtitle-size` / `--subtitle-font` / `--subtitle-bottom` / `--subtitles-enabled`）：
 
 ```bash
 python -m genvideo --subtitle-size 20      # 只改这一项，其余沿用 config.yaml
@@ -579,7 +636,7 @@ python -m genvideo
   契约细节见 `semantic-video/docs/adr/0004-clap-embedding-contract.md`。
   **待修（未完成）**：`embedding` 模式的文本入口仍是中文原文（`audio/runtime.py` 的 `beat["text"]`），
   尚未加「先译英文再 `audio-encode`」这一步；在修好之前，`embedding` 的选材质量会低于 `llm`。
-  两种模式都把结果写成工程文件 `output/script.yaml`，可手改后用 `--audio-spec` 直接渲染。
+  两种模式都把结果写成工程文件 `output/script.yaml`，可手改后用 `--script` 直接渲染。
   **成片时长 = 旁白时长 + 留白**：编排会在段落之间插「人声停、某一路声音独占」的留白（3~12 秒），
   旁白被切成多段后整体后推，留白区间自成画面格——所以成片一定比原音频长。
   `llm` 由模型判断插在哪、留多久、谁独占（音乐铺底 / 环境声 / 音效 / 静音）；
@@ -604,6 +661,19 @@ python -m genvideo
   **选材依据写进工程文件**：每条 clip 可带 `selection`（`method: llm|clap|rule`、`reason`、
   `score`、`model`），只用于追溯、不参与渲染；旧工程没有这个字段照常渲染。
   音效由标签（`背景音乐 / 音效 / 环境音`）判用途，没有 CLAP 标签时按所在目录（`Audio/bgm`、`Audio/effect`）兜底。
+  **音频标签按维度使用**：素材库按 `乐器 / 事件 / 来源 / 情绪 / 风格 / 质感 / 节奏 / 结构 / 用途 / 人声特征`
+  十个维度独立判定，读进 `AudioUnit.tag_details`（含维度、来源、置信状态、分数），提示词里写成
+  `标签 事件·滴水、来源·雨声/雷声` 这样带维度、同维度合并的形式（最多 5 个）​。`status=uncertain`
+  （维度内前两名太近）的标签**不进提示词**，否则模型会把噪声当特征（例如把雨声说成雷声）；
+  只有全部标签都不可信时才退而用原名做角色兜底。
+  **描述只取语义部分**：素材库的 `description` 以技术参数为主（`时长 15.0s / 44.1kHz / 响度 -30.5
+  dBFS / 谱质心 2670Hz / 风格：雨声、雷声`），而清单里已经单独列了时长与响度，原文照搬既重复又会
+  把末尾真正的语义挤出 40 字窗口。`semantic_description` 只取「风格：」之后的部分（无该标记时按
+  `/` 切段、丢掉含技术参数的段），再与标签去重——标签已经说过的词不重复，只补 `（钢琴、合唱）`。
+  `description_source`（`vlm` / `clap` / `dsp`）与 `role_margin`（角色判定第一名与第二名的分差）
+  一并读入：前者判断描述是否有语义，后者衡量角色判定可靠度。老版库没有这些列时逐列降级。
+  **转场只挑中性气流声**：先看标签（`事件·呼啸`、`来源·风声`），再看文件名（`whoosh / air / sweep`），
+  鼓点、riser、喜剧音效两类都不沾，一律排除；池里没有中性素材就不挂转场。
 - **固定走 `ffmpeg` 滤镜链**：切片路径不再逐帧合成，`backend` 参数被忽略（传 `frame` 只会打印提示），
   成片一次性编码，字幕由 libass 整轨烧录。
 - **画面按 fullscreen 铺满**：切片会缩放到成片尺寸并裁切（cover），`card` / `hero` 的布局参数不生效。
@@ -632,10 +702,74 @@ python -m genvideo
   逐帧后端（`frame`）同一条片约 73 分 34 秒，即渲染环节快了约 40 倍（≈167~187 fps vs 4.65 fps）。
 - **匹配质量**：分数是余弦相似度，中文小模型下 0.4~0.6 属正常区间；想更准可以换更大的模型
   （`media.database.model` 支持任意 sentence-transformers 模型名或本地路径）。
+- **CLAP 模式的中文处理**：`audio.mode: embedding` 用 CLAP 编码段落，而 CLAP 的文本塔是英文语料
+  训练的——中文直接送进去，向量会落到不相关区域（实测「雨打屋檐」最像「街头人声」）。现在先用
+  大模型把每段压成 5~8 个英文关键词再编码，结果缓存在 `output/.audio_embed/text-translation.json`
+  （同一段只翻一次，重跑零成本）；模型不可用、超时或返回格式不对时自动回退原文，不阻断出片。
+- **标签参与 rerank**：向量判断的是「氛围像不像」，素材库标签补的是「具体是什么声音」。段落里
+  出现了某个标签（完整包含，或首尾字都在——`雨声` 匹配「雨打屋檐的声音」）就给该素材 +0.05，
+  最多算 3 个。中文段落与中文标签直接对上号，不需要翻译。命中后排序会翻转的是那些「余弦只差
+  0.02~0.05」的情形，正是中文误判最容易出错的地方。
 - **画面预检（广告 / 文字卡）**：每格候选按得分从高到低检查，抽帧 OCR 后判两件事——
   命中博彩/推广关键词（广告）或画面只有居中文字（片头片尾演职员表、章节标题卡）都跳过，改用下一个候选；
   全部候选都命中时仍用最高分那个，保证视频照常生成。判定结果按切片缓存在 `ad_checks.json`，
   重复渲染不重复识别。
+
+### 片头与片尾
+
+成片最前面可以加一段**独立的标题画面**（0.5~1s，大字居中），结尾渐黑收尾：
+
+```yaml
+title:
+  enabled: true
+  text: 刻奇与幻想，昆德拉与拉康   # null = media.title → 文稿文件名
+  duration: 0.8                    # 独占时长（秒）
+  font: Songti SC                  # 与 subtitle.font 同一套写法
+  size: 0.09                       # 占视频高度的比例（1080p 约 97px）
+  color: "#FFFFFF"
+  background_mode: frame           # frame = 正片第一镜的一帧做底（默认）；color = 纯色
+  background_dim: 0.25             # 压暗强度（0 不压暗，1 全黑），与模糊一起随片头收敛到 0
+  background_blur: 36              # **起始**模糊半径（像素）：对焦渐变的起点，收尾归零
+  background: "#000000"            # background_mode=color 时的底色
+  fade_in: null                    # 淡入：null = 整段匀速渐变；数字 = 秒；0 = 直接出现
+  fade_out: 0.4                    # 片头 → 正文的交叉淡化（秒），0 = 硬切
+  max_width: 0.86                  # 超过这个宽度自动折行/缩字号
+
+outro:
+  enabled: true
+  fade: 1.0                        # 画面渐黑（秒）
+  audio_fade: 1.2                  # 音频淡出（秒），null = 与 fade 一致
+```
+
+几个要点：
+
+- **片头独占时间**：旁白、字幕、画面切点整体后移同一个偏移量（`AudioProject.with_intro`），
+  成片变长 `duration` 秒。`--duration 8` 得到的是 8 + 0.8 = 8.8s，`--duration` 只截正文；
+- **底色不是纯黑**：默认 `background_mode: frame`，从正片第一镜抽一帧，模糊后压暗 55% 做底，
+  标题像浮在画面上；片头结束切到正片时是「由虚到实」，像对了一次焦。想要纯色横幅改成 `color`；
+- **渐变以对焦为主**：片头是逐帧渲染的视频，**背景**从 `background_blur` 的模糊一路收到清晰，
+  压暗（`background_dim`）与亮度也同步收敛到「不处理」——最后一帧与正文首帧逐像素一致，
+  交叉淡化时画面不跳，只有标题在淡出。标题单独叠在最上层，全程保持清晰；
+  清晰成分按 1.5 次幂进场（人眼对「清晰度」的感知是凸的，线性混合会显得前半段没变化、
+  最后突然锐利）；
+- **片头里有「封面帧」**：渐变在片头时长的 75% 处就收敛（`FOCUS_SETTLE`），之后到交叉
+  淡化开始之间是**清晰背景 + 完整标题 + 无字幕**的静止画面（0.8s 片头约 0.2s 窗口，
+  即 0.6~0.8s）。想截封面就取这一段：`ffmpeg -ss 0.75 -i output/generated.mp4 -frames:v 1 cover.png`；
+  想要更长的窗口就把 `title.duration` 调大（窗口按比例变长）；
+- **两段渐变速率要对齐**：片头内部（0~0.8s）与「片头 → 正文」的交叉淡化是两段渐变，
+  如果交叉段太快，观感就是「一直很慢，最后一秒突然一亮」。把 `background_dim` 压到 0.25
+  （片头全亮时亮度接近正文）并把 `fade_out` 拉到 0.4s，两段每帧变化量就基本一致
+  （实测 +1.43/帧 与 +1.79/帧）；
+  片头结束用 `fade_out` 与正文交叉淡化（xfade，标题渐隐、第一镜渐显），`fade_out` 超过片头
+  时长的 60% 会被截断，否则标题来不及看清；
+- **标题来源统一**：`title.text` → `media.title` → 文稿文件名（`audio.m4a`、`narration.m4a`
+  这类通用名跳过）→ 工程名。这套链算出的就是**默认标题**：`card` / `hero` 等布局的 `title`
+  缺省（`null`）时自动用它，所以改一处 `title.text` 全片生效；某布局想单独换文案，再单独填；
+- **字号与折行**：`size` 与字幕同单位（`0~1` 占高度，`>1` 像素）。标题最多 2 行，优先在标点后
+  断行（`刻奇与幻想，` / `昆德拉与拉康`），放不下就等比缩字号，不会出画；
+- **字体**：`font` 支持路径 / 文件名 / 字体名 / 字体名+字重 / `#序号`，与字幕完全一致；
+- **关掉就是原样**：`enabled: false` 或把时长都设 0 时不生成任何额外滤镜，输出与开启前逐帧一致；
+- 片头只在切片模式（`media.type: database`）生效（它需要平移时间轴）；片尾对两种模式都生效。
 
 ### 预览选中的片段
 
@@ -691,7 +825,7 @@ layouts:
     shadow: 24              # 阴影模糊半径（0 = 不画）
     background_blur: 24     # 背景模糊半径（0 = 不模糊）
     background_darken: 0.35 # 背景压暗强度 0~1
-    title: null             # 标题；null = 自动用音频文件名（去扩展名）
+    title: null             # 标题；null = 用片头的 title.text
     title_size: 60
     title_color: "#FFFFFF"
     title_position: top     # top | bottom
@@ -918,7 +1052,7 @@ logging.basicConfig(level=logging.DEBUG)
 3. **禁用动画效果**：
 
    ```bash
-   python -m genvideo --no-animation
+   python -m genvideo --animation false
    ```
 
 4. **减少过渡效果时长**：

@@ -120,10 +120,17 @@ def prepare_project(
         raise ValueError("文稿没有定位到任何段落（检查字幕与原文稿是否对应）")
 
     audio_vectors = export_audio_vectors(db_path)
-    text_vectors = encode_texts(
-        [beat["text"][:MAX_QUERY_CHARS] for beat in beats],
-        db_path=db_path,
-    )
+    # CLAP 的文本塔是英文语料训练的：中文直接编码会落到不相关区域（实测「雨打
+    # 屋檐」最像「街头人声」）。先压成英文关键词再编码，失败自动回退原文。
+    from genvideo.audio.translate import to_english_keywords
+
+    chinese_texts = [beat["text"][:MAX_QUERY_CHARS] for beat in beats]
+    query_texts = to_english_keywords(chinese_texts, llm_config)
+    for source, translated in zip(chinese_texts, query_texts):
+        if source != translated:
+            print(f"文本检索: 「{source[:24]}」→ {translated}")
+            break
+    text_vectors = encode_texts(query_texts, db_path=db_path)
 
     narration_clips = [
         AudioClip(
@@ -151,7 +158,7 @@ def prepare_project(
         f"总长 {project.resolved_duration():.2f}s）"
     )
     save_spec(project, path)
-    print(f"编排脚本: 已写入 {path}（可手改后用 --audio-spec 直接渲染）")
+    print(f"编排脚本: 已写入 {path}（可手改后用 --script 直接渲染）")
     for line in warnings:
         print(f"警告: {line}")
     return project

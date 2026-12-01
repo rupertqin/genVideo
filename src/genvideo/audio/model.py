@@ -218,6 +218,38 @@ class AudioProject:
 
     # ---- 时间轴 ----
 
+    def with_intro(self, seconds: float) -> "AudioProject":
+        """
+        片头独占时间：所有剪辑、自动化点、叙事锚点整体后移 seconds。
+
+        片头是一段只有标题卡、没有旁白的画面，音频必须跟着让位——否则标题还在
+        屏幕上时旁白已经开口了。放在工程层平移一次，比在混音/字幕/画面各处分别
+        打补丁可靠：三者用的是同一个偏移量。
+
+        参数:
+            seconds (float): 片头时长；<=0 时原样返回
+
+        返回:
+            AudioProject: self（便于链式调用）
+        """
+        offset = float(seconds or 0.0)
+        if offset <= 0:
+            return self
+        for track in self.tracks:
+            for clip in track.clips:
+                clip.timeline_start = float(clip.timeline_start) + offset
+            for point in track.automation:
+                point.t = float(point.t) + offset
+        if self.duration:
+            self.duration = float(self.duration) + offset
+        anchors = self.meta.get("anchors")
+        if isinstance(anchors, dict) and anchors:
+            self.meta["anchors"] = {
+                str(key): float(value) + offset for key, value in anchors.items()
+            }
+        self.meta["intro_seconds"] = offset
+        return self
+
     def resolved_duration(self) -> float:
         """项目总时长：显式值优先，否则按最长剪辑（循环剪辑按 duration 算到结尾）"""
         if self.duration and self.duration > 0:

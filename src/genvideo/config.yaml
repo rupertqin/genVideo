@@ -15,7 +15,7 @@ fps: 24                # 帧率；总帧数 = 时长 x fps，直接影响编码�
 #   3:00                      -> 3 分 0 秒
 #   00:03:00                  -> 时:分:秒
 #   00:03:00.250              -> 精确到毫秒
-# duration: 00:01:05.250
+# duration: 00:00:10.250
 duration: null
 transition: 1.0        # 媒体切换过渡时长（秒）
 encoder: auto          # libx264 | h264_videotoolbox | h264_nvenc | ... | auto（自动探测硬编）
@@ -38,7 +38,7 @@ mode: llm
 
 # 编排产物（工程文件）：整片编排的唯一载体（YAML，格式见 audio/spec.py）；
 # 当前承载声音轨道（旁白/音乐/环境声/音效/转场），画面由选片决定。
-# 两种模式都写这一份；改完可用 --audio-spec 直接渲染，不再重新编排。
+# 两种模式都写这一份；改完可用 --script 直接渲染，不再重新编排。
 script: output/script.yaml
 
 
@@ -107,7 +107,7 @@ layouts:
     shadow: 24              # 卡片阴影模糊半径（像素；0 = 不画阴影）
     background_blur: 24     # 背景高斯模糊半径（0 = 不模糊）
     background_darken: 0.35 # 背景压暗强度 0~1（0 = 不压暗）
-    title: 刻奇与幻想，昆德拉与拉康             # 标题文字；null = 自动用音频文件名（去扩展名）
+    title: null             # 卡片标题；null = 用片头的 title.text（统一那一处就够，不用各填一遍）
     title_size: 60          # 标题字号（像素）
     title_color: "#FFFFFF"  # 标题颜色："#RRGGBB" / [r, g, b]
     title_position: top     # 标题在卡片 top（上方）/ bottom（下方）
@@ -125,29 +125,68 @@ layouts:
     grid_alpha: 0.05        # 网格线透明度 0~1
     marks: true             # 是否画四角标记
     accent: "#5E8C7A"       # 角标颜色
-    title: 刻奇与幻想，昆德拉与拉康             # 大背景标题；null = 自动用音频文件名（去扩展名）
+    title: null             # 大背景标题；null = 用片头的 title.text
     title_size: null        # 基准字号；null = 按高度自适应（1080x1920 下 ≈340）
     title_color: "#1E252861" # 标题颜色（半透明冷墨，末尾 61 = 38% 透明度）
     title_font: null        # 标题字体路径；null = 自动找宋体
     title_max_width: 0.8    # 标题最大宽度占画布比例，超出自动缩字号
 
+# ============ 片头 / 片尾 ============
+# 片头是**独立的一段**：成片最前面插入 title.duration 秒的标题画面，
+# 旁白 / 字幕 / 画面整体后移同样时长（成片变长），--duration 不受影响。
+title:
+  enabled: true
+  # 标题文字；null = media.title → 文稿文件名（去扩展名，audio/narration 这类通用名跳过）
+  text: 刻奇与幻想，昆德拉与拉康
+  duration: 0.8           # 独占时长（秒），0.5~1s 比较合适
+  font: Songti SC         # 字体：与 subtitle.font 同一套写法（路径 / 文件名 / 字体名 / 字体名+字重）
+  size: 0.09              # 字号：占视频高度的比例（0.09 = 1080p 约 97px，>1 当像素）
+  color: "#FFFFFF"        # 标题颜色
+  # 底色：frame = 用正片第一镜的一帧（模糊 + 压暗）做背景，标题像浮在画面上，
+  #       开场不会是一段纯黑；color = 用下面的 background 纯色。
+  background_mode: frame
+  background_dim: 0.25    # frame 模式的压暗强度（0 不压暗，1 全黑；太暗会导致交叉时亮度突跳）
+  background_blur: 36     # 片头**起始**模糊半径（像素），越大对焦渐变越明显，收尾时归零
+  background: "#000000"   # background_mode=color 时的底色
+  fade_in: null           # 淡入：null = 整段匀速渐变（片头多长就渐入多久）；数字 = 秒；0 = 直接出现
+  fade_out: 0.4           # 片头 → 正文的交叉淡化（秒）；0 = 硬切（不超过片头时长的 60%）
+  max_width: 0.86         # 最大宽度占画布比例，超出自动缩字号
+
+# 片尾：末尾画面渐黑 + 音乐/环境声淡出（旁白说完即止）
+outro:
+  enabled: true
+  fade: 1.0               # 画面渐黑时长（秒）；0 = 不淡出
+  audio_fade: 1.2         # 音频淡出时长（秒）；null = 与画面一致
+
 # ============ 字幕 ============
 subtitle:
-  enabled: true          # 是否叠加字幕（可用 --no-subtitles 临时关闭）
+  enabled: true          # 是否叠加字幕（可用 --subtitles-enabled false 临时关闭）
 
   # 字幕文件；null = 自动用「与音频同名的 .srt」
   #   assets/audio/audio.wav  ->  assets/audio/audio.srt
   #   assets/audio/第14集.wav  ->  assets/audio/第14集.srt
   # 名字不一致时在这里写完整路径，例如 assets/audio/017、第14集.srt
   path: null
-  font: null             # 字体文件；null = 自动选择系统中文字体
+  # 字体：null = 自动选（本机命中 /System/Library/Fonts/Hiragino Sans GB.ttc）
+  #   五种写法都认，不分大小写：
+  #     绝对/相对路径   /System/Library/Fonts/Hiragino Sans GB.ttc、assets/fonts/x.otf
+  #     文件名          Hiragino Sans GB.ttc 或 Hiragino Sans GB
+  #     字体名          Hiragino Sans GB、Songti SC（在系统字体目录里按名字找）
+  #     字体名 + 字重   Hiragino Sans GB W6、Songti SC Regular、Heiti SC Medium
+  #     路径 + 序号     /System/Library/Fonts/Supplemental/Songti.ttc#6
+  #   只写 family 时取常规字重；粗体字重（W6/Bold/Black）通过 ASS 的 Bold 传给 libass
+  # font: Songti SC Black
+  # font: Lantinghei SC Demibold
+  # font: Lantinghei SC Heavy
+  font: PingFang SC Semibold
+  # font: PingFang SC
   # 字号单位：0~1 是「占视频高度的比例」，大于 1 当像素（兼容老写法 size: 40）
   #   0.021 → 竖屏 1080x1920 约 40px；0.052 → 横屏 1080p 约 56px，换分辨率自动等比缩放
   size: 0.04            # 字号比例；null = 按视频高度自适应（0.05）
   size_landscape: 0.06  # 横屏字号比例（横屏字幕更大）；null = 沿用 size
 
   bottom: 0.18           # 距底部高度比例（竖屏 / 默认；0.18 = 视频高度的 18%）
-  bottom_landscape: 0.06 # 横屏（HD）距底部高度比例，横屏字幕更靠底部
+  bottom_landscape: 0.1 # 横屏（HD）距底部高度比例，横屏字幕更靠底部
   max_width: 0.9         # 单行最大宽度占视频宽度比例，超出自动折行
   line_spacing: 1.25     # 行距倍数
   stroke_width: 0.055    # 文字阴影偏移量：0~1 是「字号的比例」，大于 1 当像素；0 = 无阴影

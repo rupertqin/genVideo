@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 import bisect
+import glob
 import os
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from functools import lru_cache
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import av
 import numpy as np
@@ -40,6 +42,40 @@ FONT_CANDIDATES = (
     "C:/Windows/Fonts/simhei.ttf",
     "C:/Windows/Fonts/arial.ttf",
 )
+
+# 配置里只写「字体名」或「文件名」时，去这些目录里找（按顺序）
+FONT_SEARCH_DIRS: Tuple[str, ...] = (
+    "/System/Library/Fonts",
+    "/System/Library/Fonts/Supplemental",
+    "/Library/Fonts",
+    os.path.expanduser("~/Library/Fonts"),
+    "/usr/share/fonts",
+    "/usr/local/share/fonts",
+    "C:/Windows/Fonts",
+)
+
+# 字体文件后缀（扫描目录时只认这些）
+FONT_EXTS = (".ttc", ".ttf", ".otf", ".otc")
+
+# macOS 把用户在「系统设置 → 字体」里下载的字体放在 AssetsV2 下，路径带随机哈希，
+# 不在标准字体目录里（例如报隶书 Baoli SC 就在这儿）。不补进来就永远查不到。
+ASSET_FONT_GLOBS = (
+    "/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData",
+)
+
+
+@lru_cache(maxsize=1)
+def _font_dirs() -> Tuple[str, ...]:
+    """实际搜索目录：固定列表 + 按需下载字体目录"""
+    dirs = list(FONT_SEARCH_DIRS)
+    for pattern in ASSET_FONT_GLOBS:
+        dirs.extend(sorted(glob.glob(pattern)))
+    return tuple(dirs)
+
+
+def looks_like_path(value: str) -> bool:
+    """值是路径（而不是字体名）：含分隔符或以字体后缀结尾"""
+    return "/" in value or "\\" in value or value.lower().endswith(FONT_EXTS)
 
 
 @dataclass
@@ -245,6 +281,205 @@ def find_default_font() -> Optional[str]:
     return None
 
 
+# 一个字体文件里的「字面」（face）：.ttc / .otc 是集合，index 指定取第几个字重
+@dataclass(frozen=True)
+class FontFace:
+    path: str
+    index: int = 0
+    family: str = ""
+    style: str = ""
+
+    @property
+    def label(self) -> str:
+        name = " ".join(part for part in (self.family, self.style) if part).strip()
+        return name or os.path.basename(self.path)
+
+
+# 字重名 → ASS 的粗体标记。libass 只按 family 找字体，再带一个 weight 请求
+# （Bold=-1 → weight 700），实测 coretext 会因此挑中 .ttc 里的 W6，而不是固定取第 0 个。
+BOLD_STYLES = ("bold", "black", "heavy", "semibold", "demibold", "extrabold", "ultrabold")
+# Hiragino 的 W6 及以上在系统里就是半粗 / 粗体
+BOLD_WEIGHT_PREFIX = ("w6", "w7", "w8", "w9")
+# 这些字重名等于「常规」，ASS 的 Fontname 直接写 family 就行
+REGULAR_STYLES = ("regular", "normal", "book", "roman", "w3", "w4")
+
+
+def _font_faces(path: str, limit: int = 32) -> List[Tuple[int, str, str]]:
+    """枚举一个字体文件里的所有 face（.ttf 通常 1 个，.ttc 可能有十几个）"""
+    from PIL import ImageFont
+
+    faces: List[Tuple[int, str, str]] = []
+    for index in range(limit):
+        try:
+            family, style = ImageFont.truetype(path, 12, index=index).getname()
+        except Exception:
+            break
+        faces.append((index, (family or "").strip(), (style or "").strip()))
+    return faces
+
+
+@lru_cache(maxsize=8)
+def _font_index(search_dirs: Tuple[str, ...]) -> Dict[str, Tuple[str, int]]:
+    """
+    字体目录索引：文件名 / family / 「family + 字重」都映射到 (路径, face 序号)。
+
+    必须扫每个 face，而不是只开第 0 个：``STHeiti Medium.ttc`` 的第 0 个 face 是
+    ``Heiti TC``（繁体），``Songti.ttc`` 的第 0 个是 ``Songti SC Black``，
+    只认第 0 个就会把「宋体」解析成最粗的那一档，也查不到 ``Heiti SC``。
+    """
+    index: Dict[str, Tuple[str, int]] = {}
+    entries: List[Tuple[str, str, str, int]] = []
+    file_names: Dict[str, str] = {}
+    for directory in search_dirs:
+        if not directory or not os.path.isdir(directory):
+            continue
+        for name in sorted(os.listdir(directory)):
+            if not name.lower().endswith(FONT_EXTS):
+                continue
+            path = os.path.join(directory, name)
+            stem = os.path.splitext(name)[0].strip().lower()
+            if stem:
+                file_names.setdefault(stem, path)
+            for face_index, family, style in _font_faces(path):
+                if family:
+                    entries.append((family, (style or "").strip(), path, face_index))
+
+    def _priority(entry: Tuple[str, str, str, int]) -> int:
+        """只写 family 名时优先常规字重，其次 Medium，最后其它"""
+        style = entry[1].lower().replace(" ", "")
+        if style in REGULAR_STYLES:
+            return 0
+        if style == "medium":
+            return 1
+        return 2
+
+    # sorted 是稳定排序：同优先级保持「目录 → 文件 → face」的顺序
+    by_path: Dict[str, List[Tuple[str, str, int]]] = {}
+    for family, style, path, face_index in sorted(entries, key=_priority):
+        index.setdefault(family.lower(), (path, face_index))
+        if style:
+            index.setdefault(f"{family} {style}".strip().lower(), (path, face_index))
+        by_path.setdefault(path, []).append((family, style, face_index))
+
+    # 文件名走同一套优先级，并挑与该文件名最像的 family：写 ``songti.ttc`` 得到的是
+    # ``Songti SC Regular``，而不是第 0 个 face（Songti.ttc 第 0 个是 Black），
+    # 也不会错挑同一文件里的 ``STSong``
+    for stem, path in file_names.items():
+        faces = by_path.get(path) or []
+        if not faces:
+            index.setdefault(stem, (path, 0))
+            continue
+
+        def resembles(face: Tuple[str, str, int]) -> int:
+            compact = face[0].replace(" ", "").lower()
+            return 0 if (stem in compact or compact in stem) else 1
+
+        # faces 已按「常规字重优先」排好序，min 在同分时返回第一个，正好是 Regular
+        best = min(faces, key=resembles)
+        index.setdefault(stem, (path, best[2]))
+    return index
+
+
+def _split_face_index(raw: str) -> Tuple[str, Optional[int]]:
+    """``xxx.ttc#6`` → ("xxx.ttc", 6)；没有 #序号 时返回 (原值, None)"""
+    head, sep, tail = raw.rpartition("#")
+    if sep and tail.strip().isdigit():
+        return head.strip(), int(tail.strip())
+    return raw, None
+
+
+def _path_candidates(raw: str) -> List[str]:
+    """把一个值当路径试：原值、展开 ~、补常见后缀"""
+    candidates = [raw, os.path.expanduser(raw)]
+    if not raw.lower().endswith(FONT_EXTS):
+        candidates.extend(raw + ext for ext in FONT_EXTS)
+    return candidates
+
+
+def _face_at(path: str, index: int = 0) -> Optional[FontFace]:
+    """读某个字体文件的指定 face；index 超范围时退回第 0 个"""
+    if not path or not os.path.isfile(path):
+        return None
+    from PIL import ImageFont
+
+    try:
+        family, style = ImageFont.truetype(path, 12, index=index).getname()
+    except Exception:
+        if index != 0:
+            return _face_at(path, 0)
+        family, style = os.path.splitext(os.path.basename(path))[0], ""
+    return FontFace(
+        path=os.path.abspath(path),
+        index=index,
+        family=(family or "").strip(),
+        style=(style or "").strip(),
+    )
+
+
+def resolve_font_face(
+    value=None, search_dirs: Optional[Sequence[str]] = None
+) -> Optional[FontFace]:
+    """
+    把配置里的 ``font`` 解析成具体 font face（路径 + 字重）。
+
+    支持的写法（都不区分大小写）：
+        1. 绝对 / 相对路径：``/System/Library/Fonts/Hiragino Sans GB.ttc``、``assets/fonts/x.otf``
+        2. 路径 + 显式字重：``/System/Library/Fonts/Supplemental/Songti.ttc#6``
+        3. 文件名：``Hiragino Sans GB.ttc``、``Hiragino Sans GB``
+        4. 字体名：``Hiragino Sans GB``
+        5. 字体名 + 字重：``Hiragino Sans GB W6``、``Songti SC Regular``、``Heiti SC Medium``
+
+    参数:
+        value: 配置里的 font 值；空值表示自动选
+        search_dirs: 覆盖默认搜索目录（测试用）
+
+    返回:
+        FontFace；找不到返回 None
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        default = find_default_font()
+        return _face_at(default, 0) if default else None
+
+    path_part, explicit_index = _split_face_index(raw)
+
+    # 1) 先按路径试
+    for candidate in _path_candidates(path_part):
+        if os.path.isfile(candidate):
+            return _face_at(candidate, explicit_index if explicit_index is not None else 0)
+
+    # 2) 再按「文件名 / family / family+字重」在系统字体目录里查
+    dirs = tuple(search_dirs) if search_dirs is not None else _font_dirs()
+    key = os.path.splitext(os.path.basename(path_part))[0].strip().lower()
+    if not key:
+        return None
+    hit = _font_index(dirs).get(key)
+    if not hit:
+        return None
+    path, found_index = hit
+    return _face_at(path, explicit_index if explicit_index is not None else found_index)
+
+
+def resolve_font_path(
+    value=None, search_dirs: Optional[Sequence[str]] = None
+) -> Optional[str]:
+    """只取路径的便捷封装（字重信息用 ``resolve_font_face``）"""
+    face = resolve_font_face(value, search_dirs)
+    return face.path if face else None
+
+
+def is_bold_face(face: Optional[FontFace]) -> bool:
+    """这个 face 该不该让 libass 以粗体（weight 700）去请求"""
+    if not face:
+        return False
+    style = (face.style or "").strip().lower().replace(" ", "")
+    if not style:
+        return False
+    if any(word in style for word in BOLD_STYLES):
+        return True
+    return style.startswith(BOLD_WEIGHT_PREFIX)
+
+
 # 需要处理的标点：逗号和句号（含中英文），其余（？ ！ 等）保留
 PUNCT_COMMA_PERIOD = "，,。."
 
@@ -393,10 +628,14 @@ def render_subtitle_frame(
     # 字号随画布等比缩放（比例单位），老配置的像素值仍然兼容
     font_size = resolve_font_size(width, height, font_size, font_size_landscape)
 
-    resolved_font = font_path or find_default_font()
-    if resolved_font:
-        font = ImageFont.truetype(resolved_font, font_size)
-    else:
+    face = resolve_font_face(font_path)
+    try:
+        font = (
+            ImageFont.truetype(face.path, font_size, index=face.index)
+            if face
+            else ImageFont.load_default()
+        )
+    except OSError:
         font = ImageFont.load_default()
 
     max_width = width * max_width_ratio

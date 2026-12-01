@@ -20,7 +20,7 @@ import re
 import sqlite3
 import subprocess
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -239,6 +239,27 @@ ROLE_HINTS: Tuple[Tuple[str, str], ...] = (
 )
 
 
+@dataclass(frozen=True)
+class AudioTag:
+    """
+    素材库的一条音频标签。
+
+    semantic-video 按维度独立排名（乐器 / 事件 / 情绪 / 风格 / 质感 / 结构 / 来源 /
+    用途 / 节奏 / 人声特征），每个维度各有门槛，`status` 说明可信度：
+    confirmed（人工确认）/ detected（过门槛）/ uncertain（维度内前两名太近，可疑）。
+    """
+
+    name: str
+    category: str = ""
+    source: str = ""            # clap / vlm / cv / user
+    status: str = ""            # confirmed / detected / uncertain
+    score: Optional[float] = None
+
+    @property
+    def reliable(self) -> bool:
+        return self.status in ("confirmed", "detected")
+
+
 @dataclass
 class AudioUnit:
     """semantic-video 的一条音频素材（整曲或切段）"""
@@ -257,13 +278,49 @@ class AudioUnit:
     fade_out: Optional[float] = None
     silence_ratio: Optional[float] = None
     description: str = ""
+    # 标签名（只放可信的 confirmed / detected，给提示词与角色兜底用）
     tags: Tuple[str, ...] = ()
+    # 完整标签（含维度 / 来源 / 置信状态），排序后使用
+    tag_details: Tuple["AudioTag", ...] = ()
+    # 描述来源：vlm / clap / dsp（空 = 只有技术参数，没有语义描述）
+    description_source: str = ""
     # 角色来源：db = 素材库判定（权威），path = 本项目按标签/目录兜底
     role_source: str = "path"
     role_score: Optional[float] = None
+    # 第一名与第二名的分差：越大说明角色判定越可靠
+    role_margin: Optional[float] = None
     # 素材库里的原始 id：工程库用它做引用（跨库不建外键，只记来源）
     asset_id: Optional[int] = None
     unit_id: Optional[int] = None
+
+
+# 标签维度的展示顺序：先「是什么」（乐器/事件/来源），再「什么感觉」（情绪/风格/质感），
+# 最后是结构与用途——提示词里越靠前越容易被模型当作主要特征
+TAG_CATEGORY_ORDER: Tuple[str, ...] = (
+    "乐器",
+    "事件",
+    "来源",
+    "情绪",
+    "风格",
+    "质感",
+    "节奏",
+    "结构",
+    "用途",
+    "人声特征",
+)
+
+
+def _sort_tags(tags: Sequence["AudioTag"]) -> List["AudioTag"]:
+    """可信的排前面，其次按维度顺序，同维度里分数高的在前"""
+    order = {name: index for index, name in enumerate(TAG_CATEGORY_ORDER)}
+    return sorted(
+        tags,
+        key=lambda tag: (
+            0 if tag.reliable else 1,
+            order.get(tag.category, len(order)),
+            -(tag.score or 0.0),
+        ),
+    )
 
 
 def _normalize_role(value: Optional[str]) -> Optional[str]:
@@ -324,6 +381,11 @@ def load_audio_units(db_path: Optional[str]) -> List[AudioUnit]:
         fade_in_column = "u.fade_in" if "fade_in" in unit_columns else "NULL"
         fade_out_column = "u.fade_out" if "fade_out" in unit_columns else "NULL"
         silence_column = "u.silence_ratio" if "silence_ratio" in unit_columns else "NULL"
+        # 描述来源（vlm / clap / dsp）与角色判定的余量，老库没有就留空
+        desc_source_column = (
+            "u.description_source" if "description_source" in unit_columns else "''"
+        )
+        role_margin_column = "u.role_margin" if "role_margin" in unit_columns else "NULL"
 
         rows = connection.execute(
             f"""
@@ -333,7 +395,9 @@ def load_audio_units(db_path: Optional[str]) -> List[AudioUnit]:
                    u.loudness_db, u.bpm, u.description,
                    {fade_in_column} AS fade_in, {fade_out_column} AS fade_out,
                    {silence_column} AS silence_ratio,
-                   {role_column} AS audio_role, {score_column} AS role_score
+                   {role_column} AS audio_role, {score_column} AS role_score,
+                   {desc_source_column} AS description_source,
+                   {role_margin_column} AS role_margin
             FROM units u
             JOIN assets a ON a.id = u.asset_id
             WHERE a.kind = 'audio'
@@ -341,17 +405,37 @@ def load_audio_units(db_path: Optional[str]) -> List[AudioUnit]:
             """
         ).fetchall()
 
-        tag_map = {}
+        tag_map: Dict[int, List[AudioTag]] = {}
         if "unit_tags" in tables and "tags" in tables:
+            tag_columns = {row[1] for row in connection.execute("PRAGMA table_info(tags)")}
+            link_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(unit_tags)")
+            }
+            category_column = "t.category" if "category" in tag_columns else "''"
+            source_column = "ut.source" if "source" in link_columns else "''"
+            status_column = "ut.status" if "status" in link_columns else "''"
+            score_column = "ut.score" if "score" in link_columns else "NULL"
             for row in connection.execute(
-                """
-                SELECT ut.unit_id, t.name
+                f"""
+                SELECT ut.unit_id, t.name, {category_column}, {source_column},
+                       {status_column}, {score_column}
                 FROM unit_tags ut
                 JOIN tags t ON t.id = ut.tag_id
                 WHERE COALESCE(ut.status, '') <> 'rejected'
                 """
             ):
-                tag_map.setdefault(row[0], []).append(row[1])
+                name = (row[1] or "").strip()
+                if not name:
+                    continue
+                tag_map.setdefault(row[0], []).append(
+                    AudioTag(
+                        name=name,
+                        category=(row[2] or "").strip(),
+                        source=(row[3] or "").strip(),
+                        status=(row[4] or "").strip(),
+                        score=float(row[5]) if row[5] is not None else None,
+                    )
+                )
     finally:
         connection.close()
 
@@ -368,7 +452,10 @@ def load_audio_units(db_path: Optional[str]) -> List[AudioUnit]:
         if duration <= 0:
             skipped += 1
             continue
-        tags = tuple(tag_map.get(row["unit_id"], ()))
+        details = tuple(_sort_tags(tag_map.get(row["unit_id"], [])))
+        # 只有 confirmed / detected 进 tags；全都不可信时保留原名，别让角色兜底失去依据
+        reliable = [tag.name for tag in details if tag.reliable]
+        tags = tuple(dict.fromkeys(reliable or [tag.name for tag in details]))
         name = row["name"] or os.path.basename(path)
         # 素材库的角色是权威（CLAP + 声学特征判的），没有才退回标签/目录兜底
         db_role = _normalize_role(row["audio_role"])
@@ -392,9 +479,14 @@ def load_audio_units(db_path: Optional[str]) -> List[AudioUnit]:
                 ),
                 description=(row["description"] or "").strip(),
                 tags=tags,
+                tag_details=details,
+                description_source=(row["description_source"] or "").strip(),
                 role_source="db" if db_role else "path",
                 role_score=(
                     float(row["role_score"]) if row["role_score"] is not None else None
+                ),
+                role_margin=(
+                    float(row["role_margin"]) if row["role_margin"] is not None else None
                 ),
                 asset_id=int(row["asset_id"]),
                 unit_id=int(row["unit_id"]),

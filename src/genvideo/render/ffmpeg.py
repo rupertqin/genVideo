@@ -55,6 +55,7 @@ def render_slideshow_ffmpeg(
     layout_options: Optional[dict] = None,
     segment_transitions: Optional[Sequence[float]] = None,
     audio_plan: Optional[AudioPlan] = None,
+    outro: Optional[dict] = None,
 ) -> None:
     """
     用纯 ffmpeg 滤镜链渲染轮播视频（图片段或视频段）。
@@ -76,6 +77,7 @@ def render_slideshow_ffmpeg(
         encoder / preset / bitrate: 编码参数
         layout_name: 布局组件名（fullscreen / card / hero），与 frame 后端共用同一套定义
         layout_options: 布局参数（与 frame 后端一致）
+        outro: 片尾淡出 {"fade": 画面秒数, "audio_fade": 音频秒数}；None = 不淡出
 
     异常:
         ValueError: 视频段配了非 fullscreen 布局，或 layout 暂不支持 ffmpeg 后端
@@ -121,6 +123,7 @@ def render_slideshow_ffmpeg(
             fit=(layout_options or {}).get("fit") or "cover",
             transitions=segment_transitions,
             audio_plan=audio_plan,
+            outro=outro,
         )
         ensure_parent_dir(output_path)
         print("ffmpeg 命令:", " ".join(command))
@@ -248,7 +251,7 @@ def _prepare_ass(
 
     fontsdir = None
     if (options or {}).get("font_path"):
-        fontsdir = resolve_font(options)[1]
+        fontsdir = resolve_font(options).fontsdir
     return ass_path, fontsdir, tmpdir
 
 
@@ -530,6 +533,7 @@ def _build_command(
     fit: str = "cover",
     transitions: Optional[Sequence[float]] = None,
     audio_plan: Optional[AudioPlan] = None,
+    outro: Optional[dict] = None,
 ) -> List[str]:
     """组装完整 ffmpeg 命令（背景/段落输入 + filter_complex + 音频 + 编码）。"""
     n = len(durations)
@@ -590,6 +594,7 @@ def _build_command(
         img_base=img_base, mask_idx=mask_idx, has_bg=has_bg,
         has_mask=mask_path is not None, hero_rect=hero_rect,
         fit=fit, transitions=transitions,
+        outro=outro,
     )
 
     audio_label = None
@@ -598,6 +603,16 @@ def _build_command(
             audio_plan.narration, audio_plan.tracks, total, source_index
         )
         filters = f"{filters};{audio_filters}"
+
+    # 片尾音频淡出：挂在最终混音（或单条旁白）之后，旁白说完即止
+    if outro and float(outro.get("audio_fade") or 0.0) > 0:
+        audio_fade = min(float(outro["audio_fade"]), total)
+        fade_start = max(0.0, total - audio_fade)
+        source = audio_label or f"[{audio_idx}:a]"
+        filters += (
+            f";{source}afade=t=out:st={fade_start:.4f}:d={audio_fade:.4f}[aoutfade]"
+        )
+        audio_label = "[aoutfade]"
 
     command += ["-filter_complex", filters]
     command += ["-map", "[vout]"]
@@ -631,6 +646,7 @@ def _build_filter_complex(
     hero_rect: Tuple[int, int, int, int],
     fit: str = "cover",
     transitions: Optional[Sequence[float]] = None,
+    outro: Optional[dict] = None,
 ) -> str:
     """
     生成 filter_complex 字符串。
@@ -699,14 +715,22 @@ def _build_filter_complex(
             cur = label
         last_label = cur
 
+    # 片尾渐黑：挂在最终画面上，字幕也一起淡（观感更整）
+    total = sum(durations)
+    tail_filters: List[str] = []
+    if outro and float(outro.get("fade") or 0.0) > 0:
+        fade = min(float(outro["fade"]), total)
+        tail_filters.append(f"fade=t=out:st={max(0.0, total - fade):.4f}:d={fade:.4f}")
+    tail = ",".join(tail_filters) + "," if tail_filters else ""
+
     # 字幕：整轨 ASS 交给 libass（滤镜链只多一个节点，与字幕条数无关）
     if ass_path:
         ass_filter = f"ass=filename={escape_filter_path(ass_path)}"
         if fontsdir:
             ass_filter += f":fontsdir={escape_filter_path(fontsdir)}"
-        parts.append(f"{last_label}{ass_filter},format=yuv420p[vout]")
+        parts.append(f"{last_label}{ass_filter},{tail}format=yuv420p[vout]")
     else:
-        parts.append(f"{last_label}null[vout]")
+        parts.append(f"{last_label}null,{tail}format=yuv420p[vout]")
 
     return ";".join(parts)
 

@@ -673,3 +673,146 @@ class TestFontScaleUnits:
         assert resolve_shadow_offset(3, 56) == 3
         assert resolve_shadow_offset(0, 56) == 0
 
+
+class TestFontPathResolve:
+    """font 配置的三种写法：路径 / 文件名 / 字体名"""
+
+    def _source_font(self):
+        from genvideo.utils.subtitle_utils import find_default_font
+
+        source = find_default_font()
+        if not source:
+            pytest.skip("系统里没有可用字体")
+        return source
+
+    def test_family_name_found_in_search_dir(self, tmp_path):
+        """文件名和字体名不同时，按 family 名也能找到"""
+        import shutil
+
+        from PIL import ImageFont
+
+        from genvideo.utils.subtitle_utils import resolve_font_path
+
+        target = tmp_path / "renamed-file.ttf"
+        shutil.copy(self._source_font(), target)
+        family = ImageFont.truetype(str(target), 12).getname()[0]
+        assert family != "renamed-file"
+        assert resolve_font_path(family, search_dirs=[str(tmp_path)]) == str(target)
+
+    def test_file_name_found_in_search_dir(self, tmp_path):
+        import shutil
+
+        from genvideo.utils.subtitle_utils import resolve_font_path
+
+        target = tmp_path / "My Demo.ttf"
+        shutil.copy(self._source_font(), target)
+        assert resolve_font_path("My Demo.ttf", search_dirs=[str(tmp_path)]) == str(target)
+
+    def test_file_name_without_extension_in_search_dir(self, tmp_path):
+        import shutil
+
+        from genvideo.utils.subtitle_utils import resolve_font_path
+
+        target = tmp_path / "My Demo.ttf"
+        shutil.copy(self._source_font(), target)
+        assert resolve_font_path("my demo", search_dirs=[str(tmp_path)]) == str(target)
+        assert resolve_font_path("MY DEMO.TTF", search_dirs=[str(tmp_path)]) == str(target)
+
+    def test_absolute_path(self):
+        from genvideo.utils.subtitle_utils import resolve_font_path
+
+        source = self._source_font()
+        assert resolve_font_path(source) == os.path.abspath(source)
+
+    def test_relative_path(self, tmp_path, monkeypatch):
+        import shutil
+
+        from genvideo.utils.subtitle_utils import resolve_font_path
+
+        folder = tmp_path / "assets" / "fonts"
+        folder.mkdir(parents=True)
+        target = folder / "custom.otf"
+        shutil.copy(self._source_font(), target)
+        monkeypatch.chdir(tmp_path)
+        assert resolve_font_path("assets/fonts/custom.otf") == str(target)
+
+    def test_name_resolution_is_case_insensitive(self):
+        """family 名 / 文件名的大小写不影响解析结果"""
+        from genvideo.utils.subtitle_utils import resolve_font_face
+
+        base = resolve_font_face("Songti SC")
+        if base is None:
+            pytest.skip("本机没有 Songti SC")
+        for variant in ("songti sc", "SONGTI SC", "SoNgTi sC", "songti.ttc", "SONGTI.TTC"):
+            face = resolve_font_face(variant)
+            assert face is not None, variant
+            assert (face.family, face.index) == (base.family, base.index), variant
+
+    def test_file_name_picks_regular_weight(self):
+        """写文件名也要拿常规字重，而不是文件里第 0 个 face（Songti.ttc 第 0 个是 Black）"""
+        from genvideo.utils.subtitle_utils import resolve_font_face
+
+        face = resolve_font_face("Songti.ttc")
+        if face is None:
+            pytest.skip("本机没有 Songti.ttc")
+        assert face.family == "Songti SC"
+        assert face.style == "Regular"
+
+    def test_empty_value_falls_back_to_default(self):
+        from genvideo.utils.subtitle_utils import find_default_font, resolve_font_path
+
+        assert resolve_font_path(None) == find_default_font()
+        assert resolve_font_path("") == find_default_font()
+
+    def test_unknown_name_returns_none(self, tmp_path):
+        from genvideo.utils.subtitle_utils import resolve_font_path
+
+        assert resolve_font_path("完全没有这个字体", search_dirs=[str(tmp_path)]) is None
+
+    def test_ass_warns_when_font_path_missing(self, capsys):
+        """写的是路径却不存在：告警并回退 Sans"""
+        from genvideo.render.subtitles_ass import resolve_font
+
+        spec = resolve_font({"font_path": "/nope/missing.ttf"})
+        assert (spec.fontname, spec.fontsdir) == ("Sans", None)
+        assert "找不到字体" in capsys.readouterr().out
+
+    def test_unknown_font_name_passed_to_libass(self, capsys):
+        """纯字体名找不到文件时不回退 Sans：交给系统字体服务（如 macOS 按需下载的字体）"""
+        from genvideo.render.subtitles_ass import resolve_font
+
+        spec = resolve_font({"font_path": "Some Unknown Font"})
+        assert spec.fontname == "Some Unknown Font"
+        assert spec.fontsdir is None
+        assert "找不到字体" not in capsys.readouterr().out
+
+    def test_looks_like_path(self):
+        from genvideo.utils.subtitle_utils import looks_like_path
+
+        assert looks_like_path("/System/Library/Fonts/Hiragino Sans GB.ttc")
+        assert looks_like_path("assets/fonts/x.otf")
+        assert looks_like_path("Songti.ttc")
+        assert not looks_like_path("Baoli SC")
+        assert not looks_like_path("Hiragino Sans GB W6")
+
+    def test_asset_font_dirs_included(self):
+        """macOS 按需下载的字体在 AssetsV2 里，必须进搜索目录"""
+        import os
+
+        from genvideo.utils.subtitle_utils import _font_dirs
+
+        dirs = _font_dirs()
+        asset_dirs = [d for d in dirs if "AssetsV2" in d]
+        if not asset_dirs:
+            pytest.skip("本机没有 AssetsV2 字体")
+        assert all(os.path.isdir(d) for d in asset_dirs)
+
+    def test_asset_only_font_resolves(self):
+        """报隶书这类只在 AssetsV2 里的字体也能解析到具体 face"""
+        from genvideo.utils.subtitle_utils import resolve_font_face
+
+        face = resolve_font_face("Baoli SC")
+        if face is None:
+            pytest.skip("本机没有 Baoli SC")
+        assert face.family == "Baoli SC"
+        assert "AssetsV2" in face.path

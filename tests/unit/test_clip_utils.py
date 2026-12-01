@@ -659,3 +659,114 @@ class TestClipCachePath:
 
         assert clip_utils.CLIP_CACHE_VERSION in path
         assert f"/{clip_utils.CLIP_CACHE_VERSION}_" in path
+
+AUDIO_SCHEMA = """
+CREATE TABLE assets (
+    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'video', mime TEXT, duration REAL DEFAULT 0,
+    width INTEGER DEFAULT 0, height INTEGER DEFAULT 0, fps REAL DEFAULT 0,
+    has_audio INTEGER DEFAULT 0
+);
+CREATE TABLE units (
+    id INTEGER PRIMARY KEY, asset_id INTEGER NOT NULL, idx INTEGER NOT NULL,
+    start_time REAL, end_time REAL, duration REAL, description TEXT,
+    loudness_db REAL, bpm REAL, audio_role TEXT, role_score REAL,
+    role_margin REAL, description_source TEXT, UNIQUE(asset_id, idx)
+);
+CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, category TEXT);
+CREATE TABLE unit_tags (
+    unit_id INTEGER, tag_id INTEGER, source TEXT, status TEXT, score REAL
+);
+"""
+
+
+def _make_audio_db(tmp_path, tags, legacy_tags_table=False):
+    """造一个只含音频素材的库；tags 为 (name, category, status, score) 列表"""
+    audio_file = tmp_path / "whoosh.mp3"
+    audio_file.write_bytes(b"")
+    db_path = tmp_path / "semantic_video.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(AUDIO_SCHEMA)
+    conn.execute(
+        "INSERT INTO assets(id, path, name, kind, duration) VALUES (1, ?, 'whoosh.mp3', 'audio', 2.0)",
+        (str(audio_file),),
+    )
+    conn.execute(
+        "INSERT INTO units(asset_id, idx, start_time, end_time, duration, description,"
+        " loudness_db, audio_role, role_score, role_margin, description_source)"
+        " VALUES (1, 0, 0, 2, 2, '空气流动的呼啸声', -25.2, 'transition', 0.61, 0.35, 'clap')"
+    )
+    if legacy_tags_table:
+        # 老库没有 category 列
+        conn.execute("DROP TABLE tags")
+        conn.execute("CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")
+        conn.execute("DROP TABLE unit_tags")
+        conn.execute("CREATE TABLE unit_tags (unit_id INTEGER, tag_id INTEGER, source TEXT, status TEXT)")
+    for index, (name, category, status, score) in enumerate(tags, start=1):
+        if legacy_tags_table:
+            conn.execute("INSERT INTO tags(id, name) VALUES (?, ?)", (index, name))
+            conn.execute(
+                "INSERT INTO unit_tags(unit_id, tag_id, source, status) VALUES (1, ?, 'clap', ?)",
+                (index, status),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO tags(id, name, category) VALUES (?, ?, ?)",
+                (index, name, category),
+            )
+            conn.execute(
+                "INSERT INTO unit_tags(unit_id, tag_id, source, status, score)"
+                " VALUES (1, ?, 'clap', ?, ?)",
+                (index, status, score),
+            )
+    conn.commit()
+    conn.close()
+    return str(db_path)
+
+
+class TestAudioTags:
+    """素材库重新解析后：标签带维度 / 置信状态，描述带来源"""
+
+    def test_tag_details_carry_dimension_and_status(self, tmp_path):
+        db = _make_audio_db(
+            tmp_path,
+            [("呼啸", "事件", "detected", 0.57), ("风声", "来源", "confirmed", 0.66)],
+        )
+        unit = load_audio_units(db)[0]
+        # 维度顺序：事件在来源之前（先「发生了什么」，再「声音来自哪」）
+        assert [tag.name for tag in unit.tag_details] == ["呼啸", "风声"]
+        assert unit.tag_details[0].category == "事件"
+        assert unit.tag_details[0].source == "clap"
+        assert unit.tag_details[0].score == pytest.approx(0.57)
+        assert unit.tag_details[0].reliable is True
+
+    def test_uncertain_tags_kept_out_of_names(self, tmp_path):
+        """uncertain 是「矮子里拔将军」，不能当成事实交给模型"""
+        db = _make_audio_db(
+            tmp_path,
+            [("呼啸", "事件", "detected", 0.57), ("雷声", "来源", "uncertain", 0.31)],
+        )
+        unit = load_audio_units(db)[0]
+        assert unit.tags == ("呼啸",)
+        assert [tag.name for tag in unit.tag_details] == ["呼啸", "雷声"]
+        assert unit.tag_details[1].reliable is False
+
+    def test_all_uncertain_keeps_names_for_role_fallback(self, tmp_path):
+        db = _make_audio_db(tmp_path, [("雷声", "来源", "uncertain", 0.31)])
+        unit = load_audio_units(db)[0]
+        assert unit.tags == ("雷声",)
+
+    def test_description_source_and_margin(self, tmp_path):
+        db = _make_audio_db(tmp_path, [("呼啸", "事件", "detected", 0.57)])
+        unit = load_audio_units(db)[0]
+        assert unit.description_source == "clap"
+        assert unit.role_margin == pytest.approx(0.35)
+        assert unit.role_source == "db"
+
+    def test_legacy_db_without_category(self, tmp_path):
+        """老版库没有 category / status 细分时照常读，不能崩"""
+        db = _make_audio_db(tmp_path, [("呼啸", "", "detected", 0.0)], legacy_tags_table=True)
+        unit = load_audio_units(db)[0]
+        assert unit.tags == ("呼啸",)
+        assert unit.tag_details[0].category == ""
+        assert unit.tag_details[0].status == "detected"

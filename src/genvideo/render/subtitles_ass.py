@@ -23,14 +23,18 @@ ASS 字幕构建（供 ffmpeg 的 libass 滤镜烧录）。
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
 from genvideo.utils.subtitle_utils import (
     NO_LINE_END,
     NO_LINE_START,
     SubtitleCue,
-    find_default_font,
+    is_bold_face,
+    looks_like_path,
     normalize_punctuation,
+    REGULAR_STYLES,
+    resolve_font_face,
     resolve_font_size,
     resolve_shadow_offset,
 )
@@ -52,7 +56,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{fontname},{fontsize},{primary},{primary},{outline_color},{back_color},0,0,0,0,100,100,0,0,{border_style},{outline},{shadow},2,{margin_l},{margin_r},{margin_v},1
+Style: Default,{fontname},{fontsize},{primary},{primary},{outline_color},{back_color},{bold},0,0,0,100,100,0,0,{border_style},{outline},{shadow},2,{margin_l},{margin_r},{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -79,28 +83,56 @@ def format_ass_time(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}.{centis:02d}"
 
 
-def resolve_font(options: Optional[dict]) -> Tuple[str, Optional[str]]:
+@dataclass(frozen=True)
+class FontSpec:
+    """libass 的字体选择结果（family + 目录 + 粗体标记）"""
+
+    fontname: str
+    fontsdir: Optional[str] = None
+    bold: int = 0
+
+
+def resolve_font(options: Optional[dict]) -> "FontSpec":
     """
     解析字幕字体。
 
+    ``font`` 可以写路径 / 文件名 / 字体名 / 「字体名 + 字重」（详见
+    ``utils.subtitle_utils.resolve_font_face``）。字重靠 ASS 的 Bold 标志传给
+    libass：它只按 family 找字体，再带一个 weight 请求，700 才会挑中 .ttc 里的
+    半粗/粗体，否则永远拿第 0 个（实测 ``Hiragino Sans GB`` 只会拿到 W3）。
+
     返回:
-        (fontname, fontsdir)：fontname 为 libass 用的 family 名，
-        fontsdir 为字体所在目录（None 表示交给 libass 自己找）。
+        FontSpec：fontname（libass 用的 family 名）、fontsdir（字体目录）、
+        bold（写进 Style 的 Bold 字段，0 / -1）
     """
     options = options or {}
-    font_path = options.get("font_path") or find_default_font()
-    if not font_path or not os.path.exists(font_path):
-        return "Sans", None
-
-    family = "Sans"
-    try:
-        from PIL import ImageFont
-
-        family = ImageFont.truetype(font_path, 20).getname()[0] or family
-    except Exception:
-        family = os.path.splitext(os.path.basename(font_path))[0]
-
-    return family, os.path.dirname(os.path.abspath(font_path))
+    requested = options.get("font_path")
+    face = resolve_font_face(requested)
+    if not face:
+        if not requested:
+            return FontSpec(fontname="Sans")
+        if not looks_like_path(str(requested)):
+            # 纯字体名无法从文件系统确认时，交给 libass 的字体提供者（macOS 的
+            # coretext 认得按需下载的字体，例如 Baoli SC）；至少不强行改成 Sans
+            return FontSpec(fontname=str(requested).strip())
+        print(
+            f"警告: 找不到字体「{requested}」，字幕回退到默认 Sans"
+            "（可以填绝对路径，或系统字体目录里的文件名 / 字体名 / 字体名+字重）"
+        )
+        return FontSpec(fontname="Sans")
+    family = face.family or os.path.splitext(os.path.basename(face.path))[0]
+    bold = -1 if is_bold_face(face) else 0
+    fontname = family
+    style = (face.style or "").strip()
+    if not bold and style and style.lower().replace(" ", "") not in REGULAR_STYLES:
+        # 非粗体的特殊字重（Medium / Light / Black 之外的）：coretext 认「family + 字重」
+        # 这种整名，能精确命中那一个字面；常规字重仍写 family，跨平台更稳
+        fontname = f"{family} {style}"
+    return FontSpec(
+        fontname=fontname,
+        fontsdir=os.path.dirname(os.path.abspath(face.path)),
+        bold=bold,
+    )
 
 
 def resolve_metrics(size: Tuple[int, int], options: Optional[dict]) -> dict:
@@ -147,12 +179,13 @@ def resolve_metrics(size: Tuple[int, int], options: Optional[dict]) -> dict:
         back_color = ass_color(SHADOW_RGBA)
         outline_color = back_color
 
-    fontname, fontsdir = resolve_font(options)
+    font = resolve_font(options)
     return {
         "width": width,
         "height": height,
-        "fontname": fontname,
-        "fontsdir": fontsdir,
+        "fontname": font.fontname,
+        "fontsdir": font.fontsdir,
+        "bold": font.bold,
         "fontsize": font_size,
         "primary": ass_color(text_color),
         "outline": outline,
@@ -173,13 +206,13 @@ def _escape_text(text: str) -> str:
     return text.strip()
 
 
-def _font_for_measure(font_path: Optional[str], font_size: int):
+def _font_for_measure(face, font_size: int):
     """取一个可度量的 PIL 字体对象（度量失败时退回默认字体）。"""
     from PIL import ImageFont
 
     try:
-        if font_path:
-            return ImageFont.truetype(font_path, font_size)
+        if face:
+            return ImageFont.truetype(face.path, font_size, index=face.index)
     except Exception:
         pass
     return ImageFont.load_default()
@@ -243,8 +276,9 @@ def build_ass(
     strip_punct = bool(options.get("strip_punct"))
 
     max_width_px = int(size[0]) * float(options.get("max_width_ratio") or 0.9)
-    font_path = options.get("font_path") or find_default_font()
-    measure_font = _font_for_measure(font_path, int(metrics["fontsize"]))
+    measure_font = _font_for_measure(
+        resolve_font_face(options.get("font_path")), int(metrics["fontsize"])
+    )
 
     dialogues = []
     for cue in cues:

@@ -735,3 +735,139 @@ class TestPrepareProject:
                 total_duration=60.0,
                 mode="llm",
             )
+
+class TestIntroOffset:
+    """片头独占时间：音频、自动化、字幕都用同一个偏移量后移"""
+
+    @staticmethod
+    def _project(duration=10.0):
+        project = AudioProject(
+            name="p",
+            duration=duration,
+            tracks=[
+                AudioTrack(
+                    role="narration",
+                    clips=[_narration(duration)],
+                    automation=[AutomationPoint(t=2.0, value_db=-6.0)],
+                )
+            ],
+        )
+        return project
+
+    def test_clip_and_duration_shift(self):
+        project = self._project()
+        project.with_intro(0.8)
+        assert project.tracks[0].clips[0].timeline_start == pytest.approx(0.8)
+        assert project.duration == pytest.approx(10.8)
+        assert project.meta["intro_seconds"] == pytest.approx(0.8)
+
+    def test_automation_shifts(self):
+        project = self._project()
+        project.with_intro(0.8)
+        assert project.tracks[0].automation[0].t == pytest.approx(2.8)
+
+    def test_zero_is_noop(self):
+        project = self._project()
+        project.with_intro(0.0)
+        assert project.tracks[0].clips[0].timeline_start == 0.0
+        assert project.duration == pytest.approx(10.0)
+        assert "intro_seconds" not in project.meta
+
+    def test_intro_becomes_silent_gap(self):
+        """片头区间没有旁白，画面正好挂标题卡"""
+        project = self._project()
+        project.with_intro(0.8)
+        gaps = project.narration_gaps(project.resolved_duration())
+        assert gaps and gaps[0][0] == pytest.approx(0.0)
+        assert gaps[0][1] == pytest.approx(0.8)
+
+    def test_shift_cues_follows_intro(self):
+        """字幕靠 project 的剪辑映射，平移后自动带同一偏移"""
+        project = self._project()
+        project.with_intro(0.8)
+        cues = [SubtitleCue(0.0, 2.0, "第一句"), SubtitleCue(5.0, 7.0, "第二句")]
+        shifted = shift_cues(project, cues, project.resolved_duration())
+        assert shifted[0].start == pytest.approx(0.8)
+        assert shifted[0].end == pytest.approx(2.8)
+        assert shifted[1].start == pytest.approx(5.8)
+
+    def test_shift_cues_without_intro_unchanged(self):
+        project = self._project()
+        cues = [SubtitleCue(0.0, 2.0, "第一句")]
+        shifted = shift_cues(project, cues, project.resolved_duration())
+        assert shifted[0].start == pytest.approx(0.0)
+        assert shifted[0].end == pytest.approx(2.0)
+
+
+class TestTagRerank:
+    """标签命中给向量打分加分：中文段落与中文标签要对得上号"""
+
+    @staticmethod
+    def _unit(uid, name, tags):
+        from genvideo.utils.clip_utils import AudioTag
+
+        return AudioUnit(
+            audio_id=f"{uid}-0",
+            path=f"/tmp/{name}.wav",
+            name=name,
+            duration=10.0,
+            role="ambience",
+            unit_id=uid,
+            asset_id=uid,
+            tag_details=tuple(
+                AudioTag(name=tag, category="来源", status="detected") for tag in tags
+            ),
+        )
+
+    def test_tag_hits_uses_prefix_and_suffix(self):
+        from genvideo.audio.autobuild import _tag_hits
+
+        unit = self._unit(1, "rain", ["雨声", "滴水"])
+        # 「雨声」不在原文里，但雨 ✓ 声 ✓
+        assert _tag_hits(unit, "雨打屋檐的声音，安静而潮湿") == 1
+        assert _tag_hits(unit, "雨声淅沥，水滴石阶") == 2
+        assert _tag_hits(unit, "钢琴独奏") == 0
+        assert _tag_hits(unit, "") == 0
+
+    def test_unreliable_tags_ignored(self):
+        from genvideo.audio.autobuild import _tag_hits
+        from genvideo.utils.clip_utils import AudioTag
+
+        unit = self._unit(1, "rain", [])
+        unit.tag_details = (
+            AudioTag(name="雨声", category="来源", status="uncertain"),
+        )
+        assert _tag_hits(unit, "雨声很大") == 0
+
+    def test_rerank_flips_close_scores(self):
+        """余弦只差 0.03 时，命中标签的素材应该翻上来"""
+        from genvideo.audio.autobuild import _best_match
+
+        rain = self._unit(1, "rain", ["雨声"])
+        crowd = self._unit(2, "crowd", ["人声"])
+        pool = [rain, crowd]
+        # crowd 更接近 query，但 rain 命中「雨」
+        audio = AudioVectors(
+            unit_ids=np.array([1, 2]),
+            vectors=np.array([[0.83, 0.558], [0.86, 0.51]], dtype=np.float32),
+        )
+        query = np.array([1.0, 0.0], dtype=np.float32)
+
+        plain, _plain_score = _best_match(pool, audio, query)
+        assert plain.name == "crowd"
+
+        picked, score = _best_match(pool, audio, query, query_text="雨打屋檐的声音")
+        assert picked.name == "rain"
+        assert score > 0.83
+
+    def test_no_text_keeps_pure_vector_order(self):
+        from genvideo.audio.autobuild import _best_match
+
+        rain = self._unit(1, "rain", ["雨声"])
+        crowd = self._unit(2, "crowd", ["人声"])
+        audio = AudioVectors(
+            unit_ids=np.array([1, 2]),
+            vectors=np.array([[0.83, 0.558], [0.86, 0.51]], dtype=np.float32),
+        )
+        picked, _score = _best_match([rain, crowd], audio, np.array([1.0, 0.0], dtype=np.float32))
+        assert picked.name == "crowd"

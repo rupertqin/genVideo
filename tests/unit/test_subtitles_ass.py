@@ -192,19 +192,44 @@ class TestBuildAss:
 
 
 class TestResolveFont:
-    def test_explicit_font_returns_family_and_dir(self, tmp_path):
-        from PIL import ImageFont
-
-        from genvideo.utils.subtitle_utils import find_default_font
+    def test_explicit_font_returns_family_and_dir(self):
+        from genvideo.utils.subtitle_utils import find_default_font, resolve_font_face
 
         font_path = find_default_font()
         if not font_path:
             pytest.skip("系统没有可用中文字体")
-        family, fontsdir = ass_mod.resolve_font({"font_path": font_path})
-        assert family == ImageFont.truetype(font_path, 20).getname()[0]
-        assert fontsdir == os.path.dirname(os.path.abspath(font_path))
+        face = resolve_font_face(font_path)
+        spec = ass_mod.resolve_font({"font_path": font_path})
+        assert spec.fontname == face.family
+        assert spec.fontsdir == os.path.dirname(os.path.abspath(font_path))
+        assert spec.bold == 0  # 冬青黑体 W3 不是粗体
+
+    def test_weight_name_sets_bold(self):
+        """字体名 + 粗体字重 → ASS 的 Bold=-1，libass 才会请求 weight 700"""
+        bold = ass_mod.resolve_font({"font_path": "Hiragino Sans GB W6"})
+        if bold.fontname == "Sans":
+            pytest.skip("系统没有 Hiragino Sans GB")
+        assert bold.bold == -1
+        assert bold.fontname == "Hiragino Sans GB"
+
+    def test_medium_weight_uses_full_name(self):
+        """Medium 不是粗体：用「family + 字重」整名，coretext 才能精确命中"""
+        spec = ass_mod.resolve_font({"font_path": "Heiti SC Medium"})
+        if spec.fontname == "Sans":
+            pytest.skip("系统没有 Heiti SC")
+        assert spec.bold == 0
+        assert spec.fontname == "Heiti SC Medium"
+
+    def test_plain_family_prefers_regular_weight(self):
+        """只写 family 时取常规字重，不会命中 Songti.ttc 的第 0 个 Black"""
+        spec = ass_mod.resolve_font({"font_path": "Songti SC"})
+        if spec.fontname == "Sans":
+            pytest.skip("系统没有 Songti SC")
+        assert spec.bold == 0
+        assert spec.fontname == "Songti SC"
 
     def test_missing_font_falls_back(self):
-        family, fontsdir = ass_mod.resolve_font({"font_path": "/nope/missing.ttf"})
-        assert family == "Sans"
-        assert fontsdir is None
+        spec = ass_mod.resolve_font({"font_path": "/nope/missing.ttf"})
+        assert spec.fontname == "Sans"
+        assert spec.fontsdir is None
+        assert spec.bold == 0

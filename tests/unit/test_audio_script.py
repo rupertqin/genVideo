@@ -4,6 +4,7 @@
 不打真网络：模型回复与 HTTP 请求都用注入的假实现。
 """
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,11 @@ import pytest
 from genvideo.audio import llm as llm_mod
 from genvideo.audio.model import AudioClip
 from genvideo.audio.script import (
+    _catalog_facts,
+    _description_extra,
+    catalog_line,
+    _is_neutral_transition,
+    semantic_description,
     apply_holds,
     build_messages,
     script_to_project,
@@ -477,6 +483,111 @@ class TestHolds:
 # ---------------------------------------------------------------------------
 # 转场音效轨（模型标 transition 才挂，素材只用中性风声）
 # ---------------------------------------------------------------------------
+
+class TestAudioTagsInPrompt:
+    """素材库标签进提示词：带维度、过滤可疑标签"""
+
+    def _unit(self, tags):
+        from genvideo.utils.clip_utils import AudioTag, AudioUnit
+
+        details = tuple(
+            AudioTag(name=name, category=category, status=status, source="clap", score=score)
+            for name, category, status, score in tags
+        )
+        reliable = [tag.name for tag in details if tag.reliable]
+        return AudioUnit(
+            audio_id="1-0",
+            path="/tmp/a.wav",
+            name="空气声",
+            duration=6.0,
+            role="ambience",
+            tags=tuple(reliable or [tag.name for tag in details]),
+            tag_details=details,
+        )
+
+    def test_labels_show_dimension(self):
+        unit = self._unit([("雨声", "来源", "detected", 0.66), ("滴水", "事件", "detected", 0.33)])
+        facts = _catalog_facts(unit)
+        assert "标签 来源·雨声、事件·滴水" in facts
+
+    def test_uncertain_labels_dropped(self):
+        unit = self._unit([("雨声", "来源", "detected", 0.66), ("雷声", "来源", "uncertain", 0.31)])
+        facts = _catalog_facts(unit)
+        assert "雨声" in facts
+        assert "雷声" not in facts
+
+    def test_no_reliable_labels_means_no_facts(self):
+        unit = self._unit([("雷声", "来源", "uncertain", 0.31)])
+        assert "标签" not in _catalog_facts(unit)
+
+    def test_neutral_by_tag_not_name(self):
+        """文件名不带 whoosh，但素材库判了「事件·呼啸」也算中性转场"""
+        unit = self._unit([("呼啸", "事件", "detected", 0.57)])
+        unit = replace(unit, role="transition", name="mixkit-1489")
+        assert _is_neutral_transition(unit) is True
+
+    def test_drum_transition_is_not_neutral(self):
+        unit = self._unit([("鼓点", "乐器", "detected", 0.71), ("快节奏", "节奏", "detected", 0.5)])
+        unit = replace(unit, role="transition", name="comedy-drum-sting")
+        assert _is_neutral_transition(unit) is False
+
+    def test_description_keeps_only_semantics(self):
+        """描述里的技术参数全部剥掉，只留「风格：」后面的语义"""
+        text = (
+            "时长 7.5s / 44.1kHz / 2声道 / 响度 -21.9 dBFS / 峰值 -1.8 dBFS / "
+            "静音 34% / 淡入 0.7s / 谱质心 877Hz / 风格：钢琴、合唱、古典"
+        )
+        assert semantic_description(text) == "钢琴、合唱、古典"
+
+    def test_description_without_style_marker(self):
+        """没有「风格：」标记时按段过滤技术参数，自由文本整段保留"""
+        assert semantic_description("时长 2.3s / 44.1kHz / 雨打屋檐的声音") == "雨打屋檐的声音"
+        assert semantic_description("雨打屋檐的声音") == "雨打屋檐的声音"
+        assert semantic_description("") == ""
+
+    def test_extra_description_skips_labeled_words(self):
+        """标签已经说过的词不再重复，只补充没覆盖的"""
+        unit = self._unit(
+            [("钢琴", "乐器", "detected", 0.7), ("古典", "风格", "detected", 0.5)]
+        )
+        unit = replace(
+            unit,
+            description="时长 7.5s / 风格：钢琴、合唱、古典、欢快",
+        )
+        assert _description_extra(unit) == "合唱、欢快"
+
+    def test_catalog_line_has_no_technical_noise(self):
+        unit = self._unit([("雨声", "来源", "detected", 0.66)])
+        unit = replace(
+            unit,
+            description="时长 15.0s / 44.1kHz / 2声道 / 响度 -30.5 dBFS / 风格：雨声、雷声",
+        )
+        line = catalog_line(unit)
+        assert "44.1kHz" not in line
+        assert "响度 -30.5 dBFS" not in line
+        assert "雷声" in line  # 标签没有的词，作为语义补充保留
+
+    def test_tag_limit_is_five(self):
+        unit = self._unit(
+            [
+                ("钢琴", "乐器", "detected", 0.7),
+                ("古典", "风格", "detected", 0.6),
+                ("欢快", "情绪", "detected", 0.5),
+                ("渐出", "结构", "detected", 0.4),
+                ("爵士", "风格", "detected", 0.3),
+                ("循环", "结构", "detected", 0.2),
+            ]
+        )
+        facts = _catalog_facts(unit)
+        # 只取前 5 个标签（同维度合并展示），第 6 个「循环」不该出现
+        assert "钢琴" in facts and "爵士" in facts
+        assert "循环" not in facts
+
+    def test_name_hint_still_works(self):
+        unit = self._unit([])
+        unit = replace(unit, role="transition", name="big-whoosh")
+        assert _is_neutral_transition(unit) is True
+
 
 class TestTransitionTrack:
     def _units(self, transition_name="air-woosh", transition_loudness=-25.0):

@@ -2,6 +2,7 @@ README.md
 pyproject.toml
 src/genvideo/__init__.py
 src/genvideo/__main__.py
+src/genvideo/clip_director.py
 src/genvideo/config.py
 src/genvideo/config.yaml
 src/genvideo/generate.py
@@ -14,12 +15,12 @@ src/genvideo.egg-info/top_level.txt
 src/genvideo/audio/__init__.py
 src/genvideo/audio/autobuild.py
 src/genvideo/audio/compile.py
-src/genvideo/audio/cue.py
+src/genvideo/audio/embed.py
 src/genvideo/audio/llm.py
 src/genvideo/audio/model.py
 src/genvideo/audio/runtime.py
+src/genvideo/audio/script.py
 src/genvideo/audio/spec.py
-src/genvideo/audio/store.py
 src/genvideo/render/__init__.py
 src/genvideo/render/encoder.py
 src/genvideo/render/ffmpeg.py
