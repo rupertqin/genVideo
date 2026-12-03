@@ -6,12 +6,13 @@ import json
 import pytest
 
 from genvideo.audio.llm import LLMConfig
+from genvideo import clip_director
 from genvideo.clip_director import (
     apply_pick,
     clip_facts,
     describe_for_prompt,
     direct_texts,
-    library_digest,
+    library_profile,
     rerank_candidates,
 )
 from genvideo.utils.clip_utils import ClipInfo, TagDetail
@@ -103,6 +104,170 @@ class TestDirectTexts:
 # 重排层
 # ---------------------------------------------------------------------------
 
+class TestOverlapReport:
+    """相邻格候选池重合度：重合高说明两格拿到同一批素材，问题在召回不在选择"""
+
+    @staticmethod
+    def _candidates(ids_per_grid):
+        return [[(_clip(cid), 0.9) for cid in ids] for ids in ids_per_grid]
+
+    def test_identical_pools_score_one(self):
+        from genvideo.generate import _overlap_report
+
+        same = ["a", "b", "c"]
+        mean, top, heavy, n = _overlap_report(self._candidates([same, same]), window=3)
+        assert mean == 1.0 and top == 1.0 and heavy == 1 and n == 2
+
+    def test_disjoint_pools_score_zero(self):
+        from genvideo.generate import _overlap_report
+
+        mean, top, heavy, _ = _overlap_report(
+            self._candidates([["a", "b"], ["c", "d"]]), window=2
+        )
+        assert mean == 0.0 and top == 0.0 and heavy == 0
+
+    def test_partial_overlap(self):
+        from genvideo.generate import _overlap_report
+
+        mean, _top, _heavy, _ = _overlap_report(
+            self._candidates([["a", "b", "c"], ["b", "c", "d"]]), window=3
+        )
+        assert mean == pytest.approx(0.5)   # {b,c} / {a,b,c,d}
+
+    def test_single_grid_is_safe(self):
+        from genvideo.generate import _overlap_report
+
+        mean, top, heavy, n = _overlap_report(self._candidates([["a"]]), window=1)
+        assert (mean, top, heavy, n) == (0.0, 0.0, 0, 1)
+
+
+class TestDiversifyWindows:
+    """相邻格候选去重：只改顺序不改集合，重合度必须下降"""
+
+    @staticmethod
+    def _candidates():
+        from genvideo.utils.clip_utils import ClipInfo
+
+        def clip(cid):
+            return ClipInfo(cid, "/v.mp4", 0.0, 5.0, 5.0, "描述")
+
+        shared = [f"s{i}" for i in range(8)]
+        first = [(clip(cid), 0.9 - i * 0.01) for i, cid in enumerate(shared)]
+        second = [(clip(cid), 0.9 - i * 0.01) for i, cid in enumerate(shared)]
+        second += [(clip(f"u{i}"), 0.7 - i * 0.01) for i in range(10)]
+        return [first, second]
+
+    def test_overlap_drops(self):
+        from genvideo.generate import _diversify_windows, _overlap_report
+
+        candidates = self._candidates()
+        before, _, _, _ = _overlap_report(candidates, window=8)
+        diversified, moved, _ranks = _diversify_windows(candidates, window=8, pool=30)
+        after, _, _, _ = _overlap_report(diversified, window=8)
+        assert before == 1.0
+        assert after < before
+        assert moved > 0
+
+    def test_no_candidate_is_dropped(self):
+        from genvideo.generate import _diversify_windows
+
+        candidates = self._candidates()
+        diversified, _, _ranks = _diversify_windows(candidates, window=8, pool=30)
+        assert [len(options) for options in diversified] == [len(o) for o in candidates]
+        ids_before = {clip.clip_id for clip, _ in candidates[1]}
+        ids_after = {clip.clip_id for clip, _ in diversified[1]}
+        assert ids_before == ids_after
+
+    def test_same_topic_pair_not_deduplicated(self):
+        """相邻两格是同一句话时，强行去重等于给同个意思配两个不相干的画面"""
+        from genvideo.generate import _diversify_windows
+
+        candidates = self._candidates()
+        texts = ["实事求是与刻奇：两种相反的认识机制", "实事求是与刻奇：两种相反的认识机制"]
+        diversified, moved, _ranks = _diversify_windows(
+            candidates, window=8, pool=30, texts=texts
+        )
+        assert moved == 0
+        assert [c.clip_id for c, _ in diversified[1][:8]] == [
+            c.clip_id for c, _ in candidates[1][:8]
+        ]
+
+    def test_different_topic_pair_deduplicated(self):
+        from genvideo.generate import _diversify_windows
+
+        candidates = self._candidates()
+        texts = ["拉康的想象界与象征界", "田忌赛马与博弈策略"]
+        diversified, moved, _ranks = _diversify_windows(
+            candidates, window=8, pool=30, texts=texts
+        )
+        assert moved > 0
+
+    def test_first_grid_untouched(self):
+        from genvideo.generate import _diversify_windows
+
+        candidates = self._candidates()
+        diversified, moved, _ranks = _diversify_windows(candidates, window=8, pool=30)
+        assert [c.clip_id for c, _ in diversified[0]] == [c.clip_id for c, _ in candidates[0]]
+        assert moved > 0
+
+
+class TestPlanBlocks:
+    """一次选得下就一次选完；装不下才缩窗口，缩到最小仍不行才分批"""
+
+    @staticmethod
+    def _data(count, per_cell=3):
+        texts = [f"第 {i} 段旁白" * 5 for i in range(count)]
+        candidates = [
+            [(_clip(f"{i}-{j}"), 0.9 - j * 0.01) for j in range(per_cell)]
+            for i in range(count)
+        ]
+        return texts, candidates
+
+    def test_explicit_batch_kept(self):
+        texts, candidates = self._data(20)
+        blocks = clip_director._plan_blocks(texts, candidates, 20, 8, 8, {})
+        assert [len(block) for block, _ in blocks] == [8, 8, 4]
+        assert all(window == 8 for _, window in blocks)
+
+    def test_small_input_is_one_call(self, monkeypatch):
+        monkeypatch.setattr(clip_director, "INPUT_TOKEN_BUDGET", 10 ** 9)
+        texts, candidates = self._data(20)
+        blocks = clip_director._plan_blocks(texts, candidates, 20, 8, 0, {})
+        assert len(blocks) == 1
+        assert blocks[0][1] == 8          # 装得下就不缩
+        assert blocks[0][0] == list(range(20))
+
+    def test_budget_never_shrinks_window(self, monkeypatch):
+        """装不下也不缩每格候选：实测 8 → 5 会让顶1 掉 0.15~0.25 分"""
+        texts, candidates = self._data(20, per_cell=8)
+        tight = clip_director._rerank_body(texts, candidates, list(range(20)), 4, {})
+        monkeypatch.setattr(
+            clip_director, "INPUT_TOKEN_BUDGET",
+            clip_director._estimate_tokens(len(tight) + 10),
+        )
+        blocks = clip_director._plan_blocks(texts, candidates, 20, 8, 0, {})
+        assert len(blocks) > 1
+        assert all(window == 8 for _, window in blocks)
+
+    def test_unsplittable_still_keeps_window(self, monkeypatch):
+        texts, candidates = self._data(20, per_cell=8)
+        monkeypatch.setattr(clip_director, "INPUT_TOKEN_BUDGET", 1)
+        blocks = clip_director._plan_blocks(texts, candidates, 20, 8, 0, {})
+        assert len(blocks) == 20          # 一批一格，但仍然给满 8 个候选
+        assert all(window == 8 for _, window in blocks)
+        assert sum(len(block) for block, _ in blocks) == 20
+
+    def test_one_shot_still_accepts_picks(self, monkeypatch):
+        """一次选完之后，格子编号仍按整片编号解析（1..N）"""
+        monkeypatch.setattr(clip_director, "INPUT_TOKEN_BUDGET", 10 ** 9)
+        texts, candidates = self._data(3)
+        reply = _reply({"picks": [{"grid": 3, "clip": "2-0"}]})
+        picks = rerank_candidates(
+            texts, candidates, _config(), chat_fn=lambda *a: reply, batch=0
+        )
+        assert picks == {2: "2-0"}
+
+
 class TestRerankCandidates:
     def _candidates(self):
         return [
@@ -159,18 +324,24 @@ class TestRerankCandidates:
     def test_empty_candidates(self):
         assert rerank_candidates(["一"], [], _config(), chat_fn=lambda *a: _reply({})) == {}
 
-    def test_pick_outside_top_k_but_in_ranking_accepted(self):
-        """召回只作参考：榜单里排第 3 的编号也算合法"""
+    def test_pick_outside_top_k_is_rejected(self):
+        """
+        Top-K 是硬边界：本格榜单排第 3 的编号没给模型看过，不能因为「它在召回里」
+        就采纳——否则等于模型可以越过窗口自己决定看什么。
+        """
         def fake(messages, config):
             return _reply({"picks": [{"grid": 1, "clip": "a3"}]})
 
         picks = rerank_candidates(
             ["一", "二", "三"], self._candidates(), _config(), chat_fn=fake, batch=8, top_k=1
         )
-        assert picks == {0: "a3"}
+        assert picks == {}
 
-    def test_pick_from_library_outside_grid_accepted(self):
-        """给了全库映射时，本格榜单之外的编号也接受"""
+    def test_pick_not_in_request_is_dropped_as_fabricated(self):
+        """
+        编号是可枚举的（4-145 这种），模型完全可能凭空写一个库里恰好存在的编号。
+        没在本次请求里出现过的编号一律丢弃：它绕过了检索，等于替我们决定素材。
+        """
         library = {"z9": _clip("z9")}
 
         def fake(messages, config):
@@ -180,7 +351,18 @@ class TestRerankCandidates:
             ["一", "二", "三"], self._candidates(), _config(), chat_fn=fake, batch=8,
             library=library,
         )
-        assert picks == {0: "z9"}
+        assert picks == {}
+
+    def test_borrow_from_another_grid_window_accepted(self):
+        """跨格借用：编号在别格的窗口里出现过，模型有权挑它"""
+        def fake(messages, config):
+            # 第 1 格借用第 2 格窗口里的 b2
+            return _reply({"picks": [{"grid": 1, "clip": "b2"}]})
+
+        picks = rerank_candidates(
+            ["一", "二", "三"], self._candidates(), _config(), chat_fn=fake, batch=8, top_k=2
+        )
+        assert picks == {0: "b2"}
 
     def test_unknown_pick_dropped_even_with_library(self):
         """编造的编号（库里也没有）照样丢弃"""
@@ -295,22 +477,48 @@ class TestClipFacts:
         assert clip_facts(clip) == ""
 
 
-class TestLibraryDigest:
-    def test_reports_inventory(self):
-        clips = [
+class TestLibraryProfile:
+    """全库能力画像：按能力维度统计，不按片名抽样"""
+
+    @staticmethod
+    def _clips():
+        return [
             _rich_clip("1-0", "影片A", 1),
             _rich_clip("1-1", "影片A", 1),
             _rich_clip("2-0", "影片B", 2),
         ]
-        digest = library_digest(clips, {"library_digest": {"films": 2, "tags": 2}})
 
-        assert "可用切片 3 条" in digest and "2 部影片" in digest
-        assert "空镜/叙事画面" in digest
-        assert "影片A" in digest and "影片B" in digest
-        assert "全景" in digest
+    def test_reports_capabilities_not_film_names(self):
+        profile = library_profile(self._clips())
+
+        assert "可用切片 3 条" in profile and "2 部影片" in profile
+        assert "空镜/叙事画面" in profile
+        # 片名不再是画像的一部分：库变大时片名抽样没有代表性
+        assert "影片A" not in profile
+        assert "景别" in profile and "全景" in profile
+
+    def test_coverage_share(self):
+        """每个标签都带覆盖率，策略层才知道「这类画面到底多不多」"""
+        profile = library_profile(self._clips())
+        assert "全景 3(100%)" in profile
+
+    def test_combination_and_duration(self):
+        profile = library_profile(self._clips())
+        assert "景别×光线" in profile
+        assert "时长" in profile and "5s" in profile
+
+    def test_rare_tags_are_separated(self):
+        """覆盖率低的标签单列，避免策略层把长尾当主力写进 intent"""
+        clips = self._clips() + [_clip("9-0")]
+        profile = library_profile(
+            clips, {"library_profile": {"combos": 0, "rare_below": 0.9}}
+        )
+        assert "稀有" in profile
+        rare_line = profile.split("稀有")[1]
+        assert "全景" in rare_line
 
     def test_empty_library(self):
-        assert library_digest([]) == ""
+        assert library_profile([]) == ""
 
 
 class TestSectionsMaterial:
@@ -333,7 +541,7 @@ class TestSectionsMaterial:
 
         assert sections[0]["material"] == "unspecified"
 
-    def test_library_digest_injected_into_prompt(self):
+    def test_library_profile_injected_into_prompt(self):
         captured = {}
 
         def fake(messages, config):
@@ -345,7 +553,7 @@ class TestSectionsMaterial:
             library=[_rich_clip("1-0", "影片A")],
         )
         assert "素材库概况" in captured["body"]
-        assert "影片A" in captured["body"]
+        assert "可用切片" in captured["body"]
 
 
 class TestRerankPayload:
@@ -411,3 +619,55 @@ class TestApplyPick:
         options = [(_clip("a1"), 0.9)]
         ordered = apply_pick(options, "zzz", {"a9": _clip("a9")})
         assert [clip.clip_id for clip, _ in ordered] == ["a1"]
+
+
+class TestClipReuseQuota:
+    """同一个片段全片最多进 2 格窗口：治「一条万能画面通吃 21 格」"""
+
+    @staticmethod
+    def _clip(cid):
+        from genvideo.utils.clip_utils import ClipInfo
+
+        return ClipInfo(cid, "/v.mp4", 0.0, 5.0, 5.0, "描述")
+
+    def _cells(self, count=5, shared="x", per_cell=3):
+        from genvideo.utils.clip_utils import ClipInfo
+
+        cells = []
+        for _ in range(count):
+            options = [(ClipInfo(shared, "/v.mp4", 0.0, 5.0, 5.0, "d"), 0.95)]
+            options += [
+                (ClipInfo(f"u{len(cells)}-{j}", "/v.mp4", 0.0, 5.0, 5.0, "d"), 0.6 - j * 0.01)
+                for j in range(per_cell - 1)
+            ]
+            cells.append(options)
+        return cells
+
+    def test_shared_clip_limited_to_two_windows(self):
+        from genvideo.generate import _limit_clip_reuse
+
+        cells = self._cells(5)
+        result, moved = _limit_clip_reuse(cells, window=2, max_cells=2)
+        used = sum(1 for options in result if options[0][0].clip_id == "x")
+        assert used == 2
+        assert moved == 3
+
+    def test_no_clip_dropped(self):
+        from genvideo.generate import _limit_clip_reuse
+
+        cells = self._cells(4)
+        result, _ = _limit_clip_reuse(cells, window=2, max_cells=2)
+        assert [len(o) for o in result] == [len(c) for c in cells]
+        for before, after in zip(cells, result):
+            assert {c.clip_id for c, _ in before} == {c.clip_id for c, _ in after}
+
+    def test_all_shared_falls_back(self):
+        """一格全是超配额片段时宁可重复，也不能空窗"""
+        from genvideo.utils.clip_utils import ClipInfo
+
+        from genvideo.generate import _limit_clip_reuse
+
+        same = [(ClipInfo("x", "/v.mp4", 0.0, 5.0, 5.0, "d"), 0.9 - i * 0.01) for i in range(3)]
+        result, _ = _limit_clip_reuse([same, same, same], window=2, max_cells=2)
+        assert all(len(options) >= 2 for options in result)
+        assert all(options[:1] for options in result)

@@ -147,13 +147,31 @@ def materials_for_grids(
     return materials
 
 
-def is_blocked(clip: Optional[ClipInfo], policy: Mapping[str, Any]) -> bool:
-    """该切片在当前策略下是否不允许用（硬过滤口径）"""
+# 文字行数达到这个数就按「满屏文字」处理：演职员表、字幕块、代码屏都属于这类。
+# 像素占比（text_score）量的是「字占多大面积」，对这种细笔画画面会严重低估。
+TEXT_LINES_LIMIT = 8
+
+
+def is_blocked(
+    clip: Optional[ClipInfo],
+    policy: Mapping[str, Any],
+    text_lines: int = 0,
+) -> bool:
+    """
+    该切片在当前策略下是否不允许用（硬过滤口径）。
+
+    三道判据互补：
+        content      —— 库里已经标成「带字/字卡」的直接淘汰（最可靠）
+        text_score   —— 文字像素占比达到阈值（大字、字幕条）
+        text_lines   —— OCR 到的行数（演职员表这类细字满屏；需要调用方先跑预检）
+    """
     if clip is None or not policy.get("filter"):
         return False
     if (clip.content or "") in TEXT_HEAVY_CONTENT:
         return True
-    return (clip.text_score or 0.0) >= float(policy.get("threshold") or 1.0)
+    if (clip.text_score or 0.0) >= float(policy.get("threshold") or 1.0):
+        return True
+    return int(text_lines or 0) >= TEXT_LINES_LIMIT
 
 
 def _score_delta(clip: ClipInfo, policy: Mapping[str, Any]) -> float:
@@ -175,6 +193,7 @@ def _score_delta(clip: ClipInfo, policy: Mapping[str, Any]) -> float:
 def adjust_options(
     options: Sequence[Tuple[ClipInfo, float]],
     policy: Mapping[str, Any],
+    text_lines: Optional[Mapping[str, int]] = None,
 ) -> Tuple[List[Tuple[ClipInfo, float]], int, bool]:
     """
     按策略过滤 / 扣分 / 加分后重排一格候选。
@@ -182,6 +201,7 @@ def adjust_options(
     参数:
         options (Sequence): 该格候选（按得分降序）
         policy (Mapping): resolve() 的结果
+        text_lines (Mapping): {clip_id: OCR 文字行数}；给了才启用行数判据
 
     返回:
         (重排后的候选, 被过滤掉的条数, 是否因全被过滤而回退)
@@ -196,8 +216,9 @@ def adjust_options(
 
     kept: List[Tuple[ClipInfo, float]] = []
     dropped = 0
+    lines = text_lines or {}
     for clip, score in options:
-        if is_blocked(clip, policy):
+        if is_blocked(clip, policy, lines.get(clip.clip_id, 0)):
             dropped += 1
             continue
         kept.append((clip, score + _score_delta(clip, policy)))

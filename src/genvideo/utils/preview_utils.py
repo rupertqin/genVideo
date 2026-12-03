@@ -13,6 +13,7 @@ from __future__ import annotations
 import html
 import os
 import subprocess
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
 
@@ -48,6 +49,8 @@ class PreviewItem:
     tags: Tuple[str, ...] = field(default_factory=tuple)
     thumbnails: List[str] = field(default_factory=list)   # 相对 HTML 的图片路径
     clip_href: str = ""                                   # 相对 HTML 的片段路径
+    # 接续换镜时，除主片段外还用了哪些（clip_id, 影片名）——一格可能跨多部影片
+    extra_shots: Tuple[Tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -175,6 +178,10 @@ h1 { font-size: 20px; margin: 0 0 6px; }
 .thumbs { display: flex; gap: 2px; }
 .thumbs img { width: 33.33%; display: block; aspect-ratio: 16 / 9; object-fit: cover; background: #000; }
 .card video { width: 100%; display: block; background: #000; }
+.usage { margin: 0 0 20px; padding: 10px 14px; background: #1e2226;
+         border: 1px solid #2c3238; border-radius: 10px; color: #cfd3d8; }
+.usage ul { margin: 6px 0 0; padding-left: 20px; }
+.usage li { margin: 2px 0; }
 .skipped { margin-top: 24px; color: #f28b82; }
 .skipped ul { margin: 6px 0 0; padding-left: 20px; color: #cfd3d8; }
 """
@@ -190,6 +197,13 @@ def _card(item: PreviewItem) -> str:
         f'<img src="{_escape(path)}" alt="格 {item.index + 1} 缩略图">' for path in item.thumbnails
     )
     looped = " · 循环填充" if item.looped else ""
+    extra = ""
+    if item.extra_shots:
+        parts = " → ".join(
+            f'clip {_escape(clip_id)} · <b>{_escape(film)}</b>'
+            for clip_id, film in item.extra_shots
+        )
+        extra = f'\n        <div class="meta">接续：{parts}</div>'
     return f"""
     <div class="card">
       <header>
@@ -197,7 +211,7 @@ def _card(item: PreviewItem) -> str:
              <span class="meta">{item.start:.2f}–{item.end:.2f}s</span></div>
         <div class="clip">clip {_escape(item.clip_id)} · 得分 {item.score:.3f}</div>
         <div class="meta">影片：<b>{_escape(item.film)}</b> · 内容：{_escape(item.content or '-')}
-             · 源 {item.source_duration:.1f}s{looped}</div>
+             · 源 {item.source_duration:.1f}s{looped}</div>{extra}
         <div class="tags">{tags}</div>
       </header>
       <div class="srt"><span class="label">字幕</span>{_escape(item.text) or '（这一格没有字幕）'}</div>
@@ -205,6 +219,75 @@ def _card(item: PreviewItem) -> str:
       <div class="thumbs">{thumbs}</div>
       <video controls preload="none" src="{_escape(item.clip_href)}"></video>
     </div>"""
+
+
+def _style_composition(items: Sequence[PreviewItem], out_dir: str) -> str:
+    """从预览缩略图统计风格构成：实拍 / 黑白 / 动画感（读不到图就跳过）"""
+    try:
+        from PIL import Image
+
+        from genvideo.utils import visual_similarity as vs
+    except ImportError:
+        return ""
+    buckets: Counter = Counter()
+    for item in items:
+        if not item.thumbnails:
+            continue
+        path = os.path.join(out_dir, item.thumbnails[0])
+        try:
+            profile = vs.frame_profile(Image.open(path).convert("RGB"))
+        except (OSError, ValueError):
+            continue
+        buckets[vs.style_bucket(profile)] += 1
+    if not buckets:
+        return ""
+    parts = "、".join(
+        f"{vs.STYLE_LABELS.get(name, name)} {count}" for name, count in buckets.most_common()
+    )
+    return f"风格构成：{parts}"
+
+
+def _summary_block(items: Sequence[PreviewItem], out_dir: str = "") -> str:
+    """
+    页面底部的一段素材使用总结：用了多少条不同切片、谁被复用、风格构成。
+
+    直接读 items 现算，不落盘、不调模型——目的是让人一眼看出「这次是不是又用了那几个」。
+    """
+    if not items:
+        return ""
+    usage: Counter = Counter()
+    film_of = {}
+    films = set()
+    for item in items:
+        usage[item.clip_id] += 1
+        film_of.setdefault(item.clip_id, item.film)
+        films.add(item.film)
+        for clip_id, film in item.extra_shots:   # 接续换镜可能跨影片，一并统计
+            usage[clip_id] += 1
+            film_of.setdefault(clip_id, film)
+            films.add(film)
+
+    reused = {clip_id: n for clip_id, n in usage.items() if n > 1}
+    repeats = sum(n - 1 for n in reused.values())
+    shots = sum(usage.values())
+
+    rows = [
+        f"片段使用：{len(items)} 格 {shots} 镜，用了 {len(usage)} 条不同切片、"
+        f"{len(films)} 部影片",
+    ]
+    if reused:
+        hot = "、".join(
+            f"{clip_id} × {n}（{film_of.get(clip_id, '未知')}）"
+            for clip_id, n in sorted(reused.items(), key=lambda kv: -kv[1])[:5]
+        )
+        rows.append(f"复用：{len(reused)} 条切片被用过多次，重复 {repeats} 处 —— {hot}")
+    else:
+        rows.append("复用：没有切片被重复使用")
+    style = _style_composition(items, out_dir) if out_dir else ""
+    if style:
+        rows.append(style)
+    body = "".join(f"<li>{_escape(row)}</li>" for row in rows)
+    return f'<div class="usage"><b>本片素材使用</b><ul>{body}</ul></div>'
 
 
 def write_preview_page(
@@ -252,6 +335,7 @@ def write_preview_page(
   共 {len(items)} 格 · 总时长 {duration:.1f}s · 音频 <code>{_escape(os.path.basename(audio_path))}</code>
   {f' · 跳过 {len(skipped)} 个候选（广告 / 文字卡）' if skipped else ''}
 </div>
+{_summary_block(items, out_dir)}
 <div class="grid">{cards}</div>
 {skipped_block}
 </body>

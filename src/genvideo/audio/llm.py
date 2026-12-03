@@ -4,15 +4,25 @@ OpenAI 兼容的 ``/chat/completions`` 客户端（httpx 直连，不引 SDK）�
 只提供一处能力：把 messages 发出去、取回第一条回复的文本。
 密钥只从环境变量读（配置项 ``llm.api_key_env``），不落进仓库。
 
+每次调用都会打一行日志：哪一处调用、发出去多少字、回来多少字、花了多少秒；
+重试也打印间隔与耗时，失败时能看出卡在哪个环节而不是只知道「跑了很久」。
+
+日志详细程度用环境变量 ``GENVIDEO_LLM_LOG`` 控制：
+    不设 / brief  一行摘要（默认）
+    full          额外把完整请求与回复存成 json，落到 output/.llm_log/
+    off           不打摘要（出错信息仍然照打）
+
 为什么手写而不用 SDK：DeepSeek / 通义 / 智谱 / Moonshot / 自建 vLLM 都讲这套协议，
 一个 POST 就够了，少一个依赖。
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from datetime import datetime
+from typing import Any, Callable, Dict, Optional, Sequence
 
 import httpx
 
@@ -21,6 +31,13 @@ DEFAULT_RETRIES = 3
 DEFAULT_TEMPERATURE = 0.2
 # 重试间隔（秒）：服务端 5xx / 429 / 网络抖动时退避，够一次抖动恢复
 RETRY_BACKOFF = (5.0, 10.0, 15.0)
+
+# 日志级别：off / brief / full
+LOG_ENV = "GENVIDEO_LLM_LOG"
+LOG_DIR_ENV = "GENVIDEO_LLM_LOG_DIR"
+DEFAULT_LOG_DIR = os.path.join("output", ".llm_log")
+# 中文约 1.5 字符一个 token（没有 usage 时用它估算）
+CHARS_PER_TOKEN = 1.5
 
 
 @dataclass
@@ -66,6 +83,7 @@ def chat(
     messages: Sequence[Dict[str, str]],
     config: LLMConfig,
     post: Optional[Callable[[str, Dict[str, Any], Dict[str, str], float], Dict[str, Any]]] = None,
+    label: str = "",
 ) -> str:
     """
     发一次对话请求，返回第一条回复的文本。
@@ -74,6 +92,7 @@ def chat(
         messages: [{"role": "system"|"user", "content": "..."}]
         config: 连接参数（密钥从 config.api_key_env 指定的环境变量读）
         post: 测试注入用的请求函数；None = 真的发 HTTP
+        label: 这一处调用的名字（「视觉策略」「选片重排」…），只用于日志
 
     异常:
         ValueError: 缺 base_url / model / 密钥
@@ -94,18 +113,95 @@ def chat(
     poster = post or _post_json
     attempts = max(1, int(config.retries))
     last_error: Optional[Exception] = None
+    tag = (label or "对话").strip()
+    prompt_chars = sum(len(str(message.get("content") or "")) for message in messages)
 
     for index in range(attempts):
+        started = time.time()
         try:
-            return _content(poster(url, payload, headers, float(config.timeout)))
+            data = poster(url, payload, headers, float(config.timeout))
         except _Retryable as error:
             last_error = error
+            spent = time.time() - started
             if index + 1 >= attempts:
+                print(f"  LLM[{tag}] 第 {index + 1}/{attempts} 次失败（{spent:.1f}s）：{error}")
                 break
             delay = RETRY_BACKOFF[min(index, len(RETRY_BACKOFF) - 1)]
-            print(f"LLM 请求失败（{error}），{delay:.0f}s 后重试（{index + 2}/{attempts}）")
+            print(
+                f"  LLM[{tag}] 第 {index + 1}/{attempts} 次失败（{spent:.1f}s）：{error}"
+                f"，{delay:.0f}s 后重试"
+            )
             time.sleep(delay)
+            continue
+        text = _content(data)
+        _report(
+            tag, config, prompt_chars, len(text), time.time() - started, data,
+            index + 1, messages,
+        )
+        return text
     raise RuntimeError(f"LLM 请求失败（{url}）: {last_error}")
+
+
+def _level() -> str:
+    level = (os.environ.get(LOG_ENV) or "brief").strip().lower()
+    return level if level in ("off", "brief", "full") else "brief"
+
+
+def _report(
+    label: str,
+    config: LLMConfig,
+    prompt_chars: int,
+    reply_chars: int,
+    elapsed: float,
+    data: Dict[str, Any],
+    attempt: int,
+    messages: Sequence[Dict[str, str]],
+) -> None:
+    """打一行调用摘要：谁、发出去多少、回来多少、多久"""
+    level = _level()
+    if level == "off":
+        return
+    usage = data.get("usage") or {}
+    prompt_tokens = int(usage.get("prompt_tokens") or round(prompt_chars / CHARS_PER_TOKEN))
+    reply_tokens = int(usage.get("completion_tokens") or round(reply_chars / CHARS_PER_TOKEN))
+    retried = f"，第 {attempt} 次才成功" if attempt > 1 else ""
+    print(
+        f"  LLM[{label}] {config.model} 输入 {prompt_chars} 字（约 {prompt_tokens} tokens）"
+        f" → 输出 {reply_chars} 字（约 {reply_tokens} tokens），耗时 {elapsed:.1f}s{retried}"
+    )
+    if level == "full":
+        _dump(label, config, data, messages, elapsed)
+
+
+def _dump(
+    label: str,
+    config: LLMConfig,
+    data: Dict[str, Any],
+    messages: Sequence[Dict[str, str]],
+    elapsed: float,
+) -> None:
+    """把完整请求与回复落盘（只在 GENVIDEO_LLM_LOG=full 时用）"""
+    directory = os.environ.get(LOG_DIR_ENV) or DEFAULT_LOG_DIR
+    try:
+        os.makedirs(directory, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        safe = "".join(char if char.isalnum() else "_" for char in label)[:40]
+        path = os.path.join(directory, f"{stamp}_{safe}.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "label": label,
+                    "model": config.model,
+                    "elapsed": round(elapsed, 3),
+                    "messages": list(messages),
+                    "reply": (data.get("choices") or [{}])[0].get("message", {}).get("content", ""),
+                    "usage": data.get("usage"),
+                },
+                handle, ensure_ascii=False, indent=2,
+            )
+        print(f"  LLM[{label}] 完整请求已存 {path}")
+    except OSError as error:
+        print(f"  LLM[{label}] 日志落盘失败：{error}")
 
 
 def _post_json(

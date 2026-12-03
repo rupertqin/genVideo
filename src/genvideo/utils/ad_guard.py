@@ -38,8 +38,9 @@ AD_CACHE_NAME = "ad_checks.json"
 
 # 关键词表 / 判定规则版本：改动时递增，让旧缓存失效
 #   v3 起抽帧预算随库内事实变化；v4 起缓存里多带底部字幕带高度；
-#   v5 起关键帧稀疏的切片改为整段解码补样（旧缓存是单帧结论，必须重算）
-KEYWORD_VERSION = "5"
+#   v5 起关键帧稀疏的切片改为整段解码补样（旧缓存是单帧结论，必须重算）；
+#   v6 起缓存里多带 OCR 文字行数（演职员表这类画面的判据）
+KEYWORD_VERSION = "6"
 
 # 单切片最多抽多少帧（关键帧过多时抽稀）
 MAX_FRAMES = 40
@@ -105,6 +106,8 @@ class AdVerdict:
     is_card: bool = False
     # 底部字幕带高度占画面高度的比例（0 = 没测到贴底文字）
     subtitle_band: float = 0.0
+    # OCR 到的文字行数：演职员表这类「字多但笔画细、像素占比很低」的画面靠它识别
+    text_lines: int = 0
 
 
 def normalize_text(text: str) -> str:
@@ -490,6 +493,7 @@ class AdScanner:
                 int(cached.get("frames") or 0),
                 bool(cached.get("card")),
                 float(cached.get("band") or 0.0),
+                int(cached.get("lines") or 0),
             )
 
         budget = self._frame_budget(clip)
@@ -498,6 +502,7 @@ class AdScanner:
         texts = []
         card_frames = 0
         bands: List[float] = []
+        most_lines = 0
         # 库内事实能直接下结论时不再逐帧判卡（广告词仍逐帧 OCR）
         known_card = (clip.content or "") == "title_card"
         known_clean = (clip.content or "") == "b_roll" and (
@@ -510,6 +515,7 @@ class AdScanner:
                 card_frames += 1
             # 字幕带要逐帧量：库内 lower_text_score 只说「底部有字」，说不出多高
             bands.append(frame_subtitle_band(lines))
+            most_lines = max(most_lines, len(lines))
         hits = match_ad_words(texts)
         # 过半画面都是文字卡才算：片段里偶尔闪一下标题卡不影响使用
         is_card = known_card or (bool(frames) and card_frames * 2 >= len(frames))
@@ -523,6 +529,7 @@ class AdScanner:
                 "hits": list(hits),
                 "frames": len(frames),
                 "band": round(band, 4),
+                "lines": most_lines,
             }
             try:
                 _save_cache(self.cache_path, self._cache)
@@ -531,4 +538,4 @@ class AdScanner:
                 if not self._save_warned:
                     print(f"提示: 广告判定缓存写入失败（{exc}），本次不缓存，继续生成")
                     self._save_warned = True
-        return AdVerdict(bool(hits), hits, len(frames), is_card, band)
+        return AdVerdict(bool(hits), hits, len(frames), is_card, band, most_lines)

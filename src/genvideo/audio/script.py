@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import partial
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from genvideo.audio.llm import LLMConfig, chat
@@ -1210,7 +1211,7 @@ def generate_script(
     name: str,
     out_path: str,
     llm_config: LLMConfig,
-    chat_fn=chat,
+    chat_fn=partial(chat, label="编排脚本"),
 ) -> Dict[str, Any]:
     """
     调模型生成编排脚本，落盘成工程规格（给人工审核）。

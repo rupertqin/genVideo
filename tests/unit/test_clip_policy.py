@@ -177,3 +177,34 @@ class TestAdjustOptions:
 
     def test_empty_options(self):
         assert clip_policy.adjust_options([], clip_policy.resolve("normal")) == ([], 0, False)
+
+
+class TestTextLinesRule:
+    """像素占比拦不住的满屏细字（演职员表），用 OCR 行数兜住"""
+
+    @staticmethod
+    def _policy():
+        return clip_policy.resolve("cinematic_broll", {})
+
+    def test_many_lines_blocked_even_with_low_coverage(self):
+        clip = _clip("1-0", content="b_roll", text_score=0.03)
+        assert clip_policy.is_blocked(clip, self._policy(), text_lines=12) is True
+
+    def test_few_lines_allowed(self):
+        clip = _clip("1-0", content="b_roll", text_score=0.03)
+        assert clip_policy.is_blocked(clip, self._policy(), text_lines=1) is False
+
+    def test_no_verdict_keeps_old_behaviour(self):
+        clip = _clip("1-0", content="b_roll", text_score=0.03)
+        assert clip_policy.is_blocked(clip, self._policy()) is False
+
+    def test_adjust_options_uses_line_map(self):
+        options = [
+            (_clip("1-0", content="b_roll", text_score=0.03), 0.9),
+            (_clip("1-1", content="b_roll", text_score=0.02), 0.8),
+        ]
+        kept, dropped, _ = clip_policy.adjust_options(
+            options, self._policy(), {"1-0": 20}
+        )
+        assert dropped == 1
+        assert [clip.clip_id for clip, _ in kept] == ["1-1"]

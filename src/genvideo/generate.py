@@ -31,7 +31,7 @@ from genvideo.utils.preview_utils import (
     PreviewSkipped,
     build_preview,
 )
-from genvideo.clip_director import apply_pick, direct_texts, rerank_candidates
+from genvideo.clip_director import TOP_K, apply_pick, direct_texts, rerank_candidates
 from genvideo.audio.llm import config_from_dict
 from genvideo.audio.compile import compile_project
 from genvideo.audio.runtime import prepare_project, project_cells, shift_cues
@@ -119,8 +119,137 @@ LEGACY_AUDIO_DIRS = (".", "media")
 
 # 一格内接续换镜的最短时长（秒）：更短的切片单独成镜会像闪帧，留到最后并进上一镜
 MIN_SHOT_SECONDS = 1.5
+# 同片惩罚只看最近几格：观众感知的是「相邻格重复」，不是「第 3 格与第 40 格同片」
+RECENT_FILM_WINDOW = 2
+# 同片扣分：与时长不足惩罚上限（0.1）同量级，只影响排名接近的候选
+RECENT_FILM_PENALTY = 0.06
+# 池子里参与重排的深度（同片/配额/相邻去重都只在这么深以内调整）
+CANDIDATE_POOL = 30
+# 同一个片段全片最多进几格的候选窗口：一条"万能"画面进 21/45 格 top8 是重复的根源
+CLIP_REUSE_MAX_CELLS = 2
+CROSS_GRID_PENALTY = 0.05
+# 相邻两格最多共享几条候选（8 条里最多 4 条）：纯扣分不管用——第 2 格的第 9 名
+# 分数往往比共享候选低 0.2，扣 0.05 根本翻不过来，所以留一个多样性下限
+CROSS_GRID_MAX_SHARED = 0.5
+# 相邻格文稿相似度超过它就视为「同一句话被切成两格」，不再强制去重
+SIMILAR_GRID_TEXT = 0.6
+# 整片复用同一部片的轻罚：按已用镜头数累加，到 FILM_REUSE_CAP 次封顶
+# （0.02 × 3 = 0.06，最重也只等于「相邻格同片」，压不过明显更贴题的画面）
+FILM_REUSE_PENALTY = 0.02
+FILM_REUSE_CAP = 3
 # 每镜从源片多截的余量（秒），避免帧取整后比排期短一帧
 CUT_EPS = 0.05
+
+
+def _frame_getter(clip_db, frame_dir):
+    """取一帧给画面对比用：先缩略图，缺了从源视频抽（带缓存）"""
+    from PIL import Image
+
+    from genvideo.utils import contact_sheet
+
+    root = contact_sheet._db_root(clip_db)
+
+    def get(clip):
+        path = contact_sheet.resolve_thumbnail(clip, root)
+        if path:
+            try:
+                return Image.open(path).convert("RGB")
+            except OSError:
+                pass
+        return contact_sheet._frame_from_source(clip, frame_dir)
+
+    return get
+
+
+def _write_visual_report(cells, clip_db, frame_dir):
+    """
+    画面层面的重复与风格报告（纯计算）。
+
+    文字分再高也看不出「两张几乎一样的脸」和「一段动画夹在实拍里」，这两行是给眼睛
+    的量化版：pHash 找近似帧，风格标量找与全片中位数差得多的镜头。
+
+    参数:
+        cells (list): 每格 {"index", "shots"}
+        clip_db (str): 语义库路径（缩略图相对路径按它定位）
+        frame_dir (str): 抽帧缓存目录
+    """
+    from genvideo.utils import visual_similarity as vs
+
+    getter = _frame_getter(clip_db, frame_dir)
+    cache = vs.load_cache(frame_dir)
+    items = []
+    for cell in cells:
+        for shot in cell.get("shots") or ():
+            profile = vs.profile_clip(shot["clip"], cache, getter)
+            if profile is not None:
+                items.append((f"#{cell['index'] + 1}", profile))
+    vs.save_cache(frame_dir, cache)
+    if not items:
+        return
+
+    pairs = vs.duplicate_pairs([(label, 0, profile) for label, profile in items])
+    if pairs:
+        nearest = pairs[0]
+        print(
+            f"  视觉重复: {len(items)} 镜中近似帧 {len(pairs)} 对（pHash ≤ "
+            f"{vs.NEAR_DUPLICATE} 位）；最接近 {nearest[0]} 与 {nearest[1]}（距离 {nearest[2]}）"
+        )
+    else:
+        print(f"  视觉重复: {len(items)} 镜中没有近似帧")
+
+    groups, sat_median, edge_median = vs.style_composition(items)
+    parts = [
+        f"{vs.STYLE_LABELS.get(name, name)} {len(labels)}"
+        for name, labels in groups.items() if labels
+    ]
+    print(
+        "  风格构成: " + " / ".join(parts)
+        + f"（饱和度中位 {sat_median:.2f}，边缘中位 {edge_median:.2f}）"
+    )
+    jumps = vs.style_jumps(items)
+    if jumps:
+        detail = "，".join(
+            f"{label} {vs.STYLE_LABELS.get(current, current)}"
+            f"（前后都是{vs.STYLE_LABELS.get(before, before)}）"
+            for label, current, before, _after in jumps[:3]
+        )
+        print(f"  风格跳变: {len(jumps)} 处 —— {detail}")
+
+
+def _write_contact_sheets(cells, candidates, picks, clip_db, preview_dir):
+    """
+    生成两张核对图：全片总览（看风格重复）与逐格候选对比（看召回还是选择出错）。
+
+    参数:
+        cells (list): 每格 {"index", "shots", "text"}
+        candidates (list): 每格候选（画面文字过滤后、模型看到的那份）
+        picks (dict): {格子下标: 选中的 clip_id}
+        clip_db (str): 语义库路径（缩略图相对路径按它定位）
+        preview_dir (str): 输出目录；None 时落到 output/preview
+    """
+    from genvideo.utils import contact_sheet
+
+    out_dir = preview_dir or os.path.join("output", "preview")
+    # 库里只有部分切片带 thumbnail_path，缺的从源视频抽一帧；抽过的存起来复用
+    frames = os.path.join(os.path.dirname(os.path.abspath(out_dir)) or ".", ".frames")
+    try:
+        overview = contact_sheet.build_overview(
+            cells,
+            os.path.join(out_dir, "contact_overview.jpg"),
+            db_path=clip_db,
+            subtitle=f"全片选片总览：{len(cells)} 格 / {sum(len(c['shots']) for c in cells)} 镜",
+            frame_cache_dir=frames,
+        )
+        sheets = contact_sheet.build_grids(
+            cells, candidates, picks, out_dir, db_path=clip_db, window=TOP_K,
+            frame_cache_dir=frames,
+        )
+    except (OSError, ValueError) as error:
+        print(f"选片核对图生成失败：{error}")
+        return
+    print(f"选片核对图: {overview}")
+    for path in sheets:
+        print(f"            {path}")
 
 
 def _subtitle_trim(clip, policy, scanner):
@@ -346,31 +475,43 @@ def _prefer_orientation(candidates, stage_size):
     return reordered
 
 
-def _prefer_unused_films(options, used_videos):
+def _penalize_recent_films(options, recent_videos, film_uses):
     """
-    把「已经用过的影片」的候选挪到后面，优先选还没出现过的影片。
+    同片扣分：邻近格重罚、整片用多了轻罚，都是连续扣分而不是二元重排。
 
-    宁可用相关性更低的未用影片，也不要整片反复出现同一部片的画面——
-    实测纯按得分选，49 段旁白只用到 10/55 部影片、最多一个切片被用 4 次。
-    只重排顺序（各组内部仍按得分降序），不淘汰任何候选：未用影片的候选
-    用完（或全被广告预检跳过）时照常落回已用影片，不会卡住。
+    以前是全局二分——影片没出现过的候选整体排在前面，于是 0.95 分的同片好画面会被
+    0.75 分的陌生画面压住，且没有上限。库里只有几十部片、上百个镜头，「全片不重复
+    影片」本来就做不到，那个二元重排更多是在牺牲相关性。
+
+    现在是两档连续惩罚：
+      1. 最近几格用过（观众能明显感觉到的重复）→ 扣 RECENT_FILM_PENALTY；
+      2. 整片用得越多扣得越多，到 FILM_REUSE_CAP 次封顶——避免一部片吃掉半部视频，
+         但远处的同片镜头只要明显更贴题仍然能胜出。
 
     参数:
         options (list[tuple[ClipInfo, float]]): 该格的候选（按得分降序）
-        used_videos (set[int]): 前面格子已经用过的影片 id
+        recent_videos (set[int]): 最近几格用过的影片 id
+        film_uses (dict[int, int]): 各影片已被用了几个镜头
 
     返回:
-        list[tuple[ClipInfo, float]]: 重排后的候选（未用影片在前）
+        list[tuple[ClipInfo, float]]: 扣分后重新排序的候选
     """
-    if not used_videos:
-        return options
-    fresh = [item for item in options if item[0].video_id not in used_videos]
-    if not fresh:
-        return options
-    return fresh + [item for item in options if item[0].video_id in used_videos]
+    if not recent_videos and not film_uses:
+        return list(options)
+    adjusted = []
+    for clip, score in options:
+        penalty = 0.0
+        if clip.video_id in recent_videos:
+            penalty += RECENT_FILM_PENALTY
+        used = film_uses.get(clip.video_id, 0)
+        if used:
+            penalty += FILM_REUSE_PENALTY * min(used, FILM_REUSE_CAP)
+        adjusted.append((clip, score - penalty))
+    adjusted.sort(key=lambda item: -item[1])
+    return adjusted
 
 
-def _apply_grid_policies(candidates, policies):
+def _apply_grid_policies(candidates, policies, scanner=None, window=None):
     """
     逐格套用画面文字过滤（硬过滤 / 连续扣分 / 字卡提权）。
 
@@ -380,6 +521,9 @@ def _apply_grid_policies(candidates, policies):
     参数:
         candidates (list[list[tuple[ClipInfo, float]]]): 每格候选（按得分降序）
         policies (list[dict]): 与格子一一对应的策略（clip_policy.resolve 的结果）
+        scanner (AdScanner): 给了且该格要硬过滤时，先对窗口内候选跑预检拿 OCR 行数
+            （演职员表这类「字多但像素占比低」的画面，只有这一层能拦住）
+        window (int): 检查前几个候选；None 表示只用 TOP_K
 
     返回:
         (候选, 被过滤掉的候选数, 回退的格数)
@@ -387,12 +531,20 @@ def _apply_grid_policies(candidates, policies):
     adjusted = []
     dropped = 0
     fallbacks = 0
+    limit = window or TOP_K
     for index, options in enumerate(candidates):
         policy = policies[index] if index < len(policies) else None
         if policy is None:
             adjusted.append(options)
             continue
-        kept, cut, fallback = adjust_options(options, policy)
+        lines = {}
+        if scanner is not None and policy.get("filter"):
+            for clip, _score in options[:limit]:
+                try:
+                    lines[clip.clip_id] = scanner.check(clip).text_lines
+                except (OSError, RuntimeError):
+                    continue
+        kept, cut, fallback = adjust_options(options, policy, lines)
         dropped += cut
         fallbacks += 1 if fallback else 0
         if fallback:
@@ -402,6 +554,171 @@ def _apply_grid_policies(candidates, policies):
             )
         adjusted.append(kept)
     return adjusted, dropped, fallbacks
+
+
+def _text_similarity(left, right):
+    """相邻格文稿的字符三元组 Jaccard：判断两格是不是在讲同一句话"""
+    def grams(text):
+        text = " ".join(str(text or "").split())
+        return {text[i:i + 3] for i in range(len(text) - 2)}
+
+    first, second = grams(left), grams(right)
+    if not first or not second:
+        return 0.0
+    return len(first & second) / len(first | second)
+
+
+def _diversify_windows(
+    candidates,
+    window=None,
+    pool=None,
+    penalty=CROSS_GRID_PENALTY,
+    max_shared=CROSS_GRID_MAX_SHARED,
+    texts=None,
+    similar_text=SIMILAR_GRID_TEXT,
+):
+    """
+    相邻格候选池去重：保证每格交给模型的清单里，来自上一格窗口的候选不超过一半。
+
+    相邻格前 8 的 Jaccard：文稿不同的相邻格平均约 6%（最高 23%），
+    但「同一句话被切成两格」的那几对是 100%——两格拿到完全相同的 8 条。
+    后者去重没有意义（本来就该是同一批画面），所以对相邻文稿高度相似的跳过。
+
+    为什么是「配额」而不是「扣分」：第 2 格的第 9 名分数通常比共享候选低 0.2，
+    扣 0.05 完全不改变顺序（实测 Jaccard 仍是 100%）。所以按分数贪心取，
+    共享条数到上限就跳过，用后面的候选补足——下限有保证，上限不干预。
+
+    只改顺序不删候选：尾部原样保留，候选全被过滤时的回退逻辑不受影响。
+
+    参数:
+        candidates (list): 每格候选（按得分降序）
+        window (int): 交给模型的条数；None 表示 TOP_K
+        pool (int): 参与重排的池子大小；None 表示 CANDIDATE_POOL
+        penalty (float): 共享候选的扣分（排序用，量级小于配额的作用）
+        max_shared (float): 允许共享的比例（0.5 = 8 条里最多 4 条）
+        texts (Sequence[str]): 每格文稿；给了就启用动态配额
+        similar_text (float): 相邻格文稿相似度超过它就不去重（同一句话被切成两格）
+
+    返回:
+        (新候选列表, 被让位的共享候选条数, 被让位候选的原始名次列表)
+    """
+    size = window or TOP_K
+    depth = max(pool or CANDIDATE_POOL, size)
+    limit = max(1, int(size * max_shared))
+    result = []
+    previous = set()
+    moved = 0
+    ranks = []
+    for position, options in enumerate(candidates):
+        # 相邻格讲的是同一句话时不做去重：硬拆只会让同一个意思配两个不相干的画面
+        same_topic = (
+            texts is not None
+            and position > 0
+            and _text_similarity(texts[position - 1], texts[position]) >= similar_text
+        )
+        quota = size if same_topic else limit
+        head = list(options[:depth])
+        tail = list(options[depth:])
+        if not previous:
+            result.append(head + tail)
+            previous = {clip.clip_id for clip, _ in head[:size]}
+            continue
+        chosen = []
+        deferred = []
+        moved_ranks = []
+        shared = 0
+        for rank, (clip, score) in enumerate(head, start=1):
+            is_shared = clip.clip_id in previous
+            if len(chosen) < size and (not is_shared or shared < quota):
+                chosen.append((clip, score - penalty if is_shared else score))
+                shared += 1 if is_shared else 0
+            else:
+                if is_shared:
+                    moved += 1
+                    moved_ranks.append(rank)
+                deferred.append((clip, score))
+        chosen.sort(key=lambda item: -item[1])
+        result.append(chosen + deferred + tail)
+        previous = {clip.clip_id for clip, _ in chosen}
+        ranks.extend(moved_ranks)
+    return result, moved, ranks
+
+
+def _limit_clip_reuse(candidates, window=None, max_cells=CLIP_REUSE_MAX_CELLS, pool=None):
+    """
+    同一片段全片最多进几格的候选窗口。
+
+    实测一条「昏暗室内两人对谈」的切片能进 21/45 格的 top8——文稿主题单一、描述又笼统，
+    于是它对任何一段都"最像"。模型每格都在同一小撮画面里挑，成片自然每次都差不多。
+
+    这里只限制「交给模型的窗口」，不删候选：配额用完的片段排到窗口之后，
+    仍可能被接续换镜用到。某格候选全部超配额时原样保留（宁可重复，不可空窗）。
+
+    参数:
+        candidates (list): 每格候选（按得分降序）
+        window (int): 交给模型的条数；None 表示 TOP_K
+        max_cells (int): 一个片段最多占几格的窗口
+        pool (int): 参与重排的池子深度；None 表示 CANDIDATE_POOL
+
+    返回:
+        (新候选列表, 被降位的条数)
+    """
+    size = window or TOP_K
+    depth = max(pool or CANDIDATE_POOL, size)
+    usage: dict = {}
+    result = []
+    moved = 0
+    for options in candidates:
+        head = list(options[:depth])
+        tail = list(options[depth:])
+        chosen = []
+        deferred = []
+        for clip, score in head:
+            used = usage.get(clip.clip_id, 0)
+            if len(chosen) < size and used < max_cells:
+                chosen.append((clip, score))
+                usage[clip.clip_id] = used + 1
+            else:
+                if used >= max_cells:
+                    moved += 1
+                deferred.append((clip, score))
+        if not chosen:                      # 一格里全是钉子户：宁可重复也不空窗
+            chosen = head[:size]
+            for clip, _score in chosen:
+                usage[clip.clip_id] = usage.get(clip.clip_id, 0) + 1
+            deferred = head[size:]
+        result.append(chosen + deferred + tail)
+    return result, moved
+
+
+def _overlap_report(candidates, window=None):
+    """
+    相邻格候选池的重合度（Jaccard）：|A∩B| / |A∪B|，各取前 window 条。
+
+    重合高说明两格拿到同一批素材——即使模型每格都挑了"最对的"，画面还是同一批。
+    这是「组合不好」在召回层的样子，只能用扩大候选池 + 多样性重排解决，调提示词没用。
+
+    参数:
+        candidates (list): 每格候选（按得分降序）
+        window (int): 取前几条；None 表示 TOP_K
+
+    返回:
+        (平均重合, 最高重合, 超过 0.6 的对数, 格数)
+    """
+    size = window or TOP_K
+    sets = [
+        {clip.clip_id for clip, _ in options[:size]}
+        for options in candidates
+        if options
+    ]
+    if len(sets) < 2:
+        return 0.0, 0.0, 0, len(sets)
+    scores = []
+    for left, right in zip(sets, sets[1:]):
+        union = left | right
+        scores.append(len(left & right) / len(union) if union else 0.0)
+    heavy = sum(1 for score in scores if score >= 0.6)
+    return sum(scores) / len(scores), max(scores), heavy, len(sets)
 
 
 def _one_line(text, limit=120):
@@ -435,7 +752,7 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
                             stage_size, fps, transition_duration, encoder="auto",
                             preview_dir=None, audio_path=None, fit="cover",
                             priority_videos=(), llm_config=None, script_text=None,
-                            clip_options=None):
+                            clip_options=None, contact_sheet=False, visual_report=False):
     """
     每个格子的字幕文字 → 匹配 semantic-video 切片 → 截取成背景视频。
 
@@ -451,6 +768,8 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         llm_config (LLMConfig): 给定则让模型参与选片（策略层拼意图 + 重排候选）
         script_text (str): 原文稿；策略层要读全文
         clip_options (dict): media.database 配置（retrieval / prompt / screen_text_filter / ad_check）
+        contact_sheet (bool): 生成选片核对图（全片总览 + 逐格候选对比）
+        visual_report (bool): 输出画面重复与风格离群报告（纯计算）
 
     返回:
         (media_items, shot_points, shot_transitions)
@@ -522,10 +841,16 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         fts_weight=float(retrieval.get("fts_weight") or 0.0),
     )
 
+    # 画面预检要早于文字过滤：演职员表这类「字多但像素占比低」的画面只有 OCR 行数能拦住
+    scanner = AdScanner(
+        cache_path=os.path.join(clip_cache_dir, AD_CACHE_NAME), budget_config=budget_config
+    )
     # 画面文字过滤：先按意图过滤 / 扣分 / 提权，再按横竖版重排（否则重排会被重新排序冲掉）
     materials = materials_for_grids(sections, len(candidates))
     policies = [resolve_policy(material, policy_config) for material in materials]
-    candidates, policy_dropped, policy_fallbacks = _apply_grid_policies(candidates, policies)
+    candidates, policy_dropped, policy_fallbacks = _apply_grid_policies(
+        candidates, policies, scanner=scanner, window=TOP_K
+    )
     if policy_dropped or policy_fallbacks:
         print(
             f"  画面文字过滤: 过滤 {policy_dropped} 个候选"
@@ -549,6 +874,27 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         f"（同向 {same_orientation}/{len(clips)} 条）"
     )
 
+    # 初始重合要在两道处理之前测：否则报出来的「去重前」已经是配额的产物了
+    overlap_before, _, _, _ = _overlap_report(candidates)
+    candidates, clip_moved = _limit_clip_reuse(candidates)
+    if clip_moved:
+        print(
+            f"  片段配额: 同一片段最多进 {CLIP_REUSE_MAX_CELLS} 格窗口，"
+            f"降位 {clip_moved} 条（其余顺延）"
+        )
+    candidates, cross_moved, cross_ranks = _diversify_windows(candidates, texts=texts)
+    overlap_mean, overlap_max, overlap_heavy, overlap_n = _overlap_report(candidates)
+    if overlap_n >= 2:
+        change = (
+            f"（初始 {overlap_before:.0%}，让位 {cross_moved} 条共享候选，"
+            f"原中位名次 {sorted(cross_ranks)[len(cross_ranks) // 2]}）"
+            if cross_moved else ""
+        )
+        print(
+            f"  候选重合: 相邻格前 {TOP_K} 平均 {overlap_mean:.0%}"
+            f"（最高 {overlap_max:.0%}，≥60% 的 {overlap_heavy} 对）{change}"
+        )
+
     # 重排层：候选按相关度列出来只是参考，模型可回库里任意编号（编造的丢弃）
     llm_picks = {}
     clip_library = {clip.clip_id: clip for clip in clips}
@@ -563,9 +909,6 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         print(f"  选片重排: 采纳 {len(llm_picks)}/{total} 格")
 
     print("切片匹配:")
-    scanner = AdScanner(
-        cache_path=os.path.join(clip_cache_dir, AD_CACHE_NAME), budget_config=budget_config
-    )
     cells = []
     ad_skipped = 0
     card_skipped = 0
@@ -574,13 +917,20 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
     seen_skip_ids = set()
     used_ids = set()
     used_videos = set()
+    recent_videos = []      # 每格用到的影片集合，只保留最近 RECENT_FILM_WINDOW 格
+    film_uses = {}          # 每部影片已经用了几个镜头（整片复用的轻罚依据）
+    adjacent_same_film = 0
     reused_count = 0
     same_film_count = 0
     chained_cells = 0
     shot_total = 0
     for index, options in enumerate(candidates):
-        # 先按「影片没出现过」重排，再套用用户指定的优先影片（显式配置优先）
-        options = _prefer_unused_films(options, used_videos)
+        # 先按「邻近格同片 / 整片复用」轻罚，再套用用户指定的优先影片（显式配置优先）
+        options = _penalize_recent_films(
+            options,
+            set().union(*recent_videos[-RECENT_FILM_WINDOW:]) if recent_videos else set(),
+            film_uses,
+        )
         # 模型的选择在「显式配置」之前生效：priority_videos 是用户点名的，必须最后说了算
         # （广告/文字卡过滤仍会把它筛掉，届时顺延下一个候选）
         pick = llm_picks.get(index)
@@ -622,6 +972,11 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
                 same_film_count += 1
             used_ids.add(shot["clip"].clip_id)
             used_videos.add(shot["clip"].video_id)
+            film_uses[shot["clip"].video_id] = film_uses.get(shot["clip"].video_id, 0) + 1
+        cell_videos = {shot["clip"].video_id for shot in shots}
+        if recent_videos and cell_videos & recent_videos[-1]:
+            adjacent_same_film += 1
+        recent_videos.append(cell_videos)
         fallbacks += 1 if fallback else 0
         for skipped_clip, verdict in skipped:
             if skipped_clip.clip_id in seen_skip_ids:
@@ -662,8 +1017,21 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
     )
     print(
         f"影片去重: 用了 {len(used_videos)} 部影片"
-        + (f"，{same_film_count} 镜只能复用已用影片（候选都撞过了）" if same_film_count else "，无重复")
+        + (f"，{same_film_count} 镜复用已用影片" if same_film_count else "，无重复")
+        + (f"，其中相邻格同片 {adjacent_same_film} 处" if adjacent_same_film else "")
     )
+
+    # 画面层面的量化报告：近似帧与风格离群（纯计算，不调用模型）
+    frames_dir = os.path.join(
+        os.path.dirname(os.path.abspath(preview_dir or os.path.join("output", "preview"))),
+        ".frames",
+    )
+    if visual_report or contact_sheet:
+        _write_visual_report(cells, clip_db, frames_dir)
+
+    # 选片核对图：文字评分看不见构图、色调、重复度，这两张图是为了让人用眼睛判断
+    if contact_sheet:
+        _write_contact_sheets(cells, candidates, llm_picks, clip_db, preview_dir)
 
     # 同一 clip 被多个镜头选中时只从源视频转码一次（取最长需求作母版），
     # 其余镜头从母版派生——避免反复解码 4K 源，这是切片阶段的主要耗时
@@ -768,6 +1136,15 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
                 description=cell["shots"][0]["clip"].description,
                 text=cell["text"],
                 tags=cell["shots"][0]["clip"].tags,
+                # 接续换镜可能跨影片，逐条列出来，预览页才知道每个片段出自哪部片
+                extra_shots=tuple(
+                    (
+                        shot["clip"].clip_id,
+                        shot["clip"].video_name
+                        or os.path.basename(shot["clip"].video_path),
+                    )
+                    for shot in cell["shots"][1:]
+                ),
             )
             for cell in cells
         ]
@@ -852,7 +1229,8 @@ def create_slideshow(media_items, audio_path, output_path,
                      clip_options=None,
                      audio_mode="llm", script_file=None, audio_spec_path=None,
                      audio_llm=None, clip_llm=None, script_only=False,
-                     title_options=None, outro_options=None):
+                     title_options=None, outro_options=None, contact_sheet=False,
+                     visual_report=False):
     """
     创建新版 MoviePy 的混合媒体轮播视频
 
@@ -1095,6 +1473,8 @@ def create_slideshow(media_items, audio_path, output_path,
             llm_config=clip_llm,
             script_text=script_text,
             clip_options=clip_options,
+            contact_sheet=contact_sheet,
+            visual_report=visual_report,
         )
         # 片头底色：从正文第一镜抽一帧压暗做底，避免开场是纯黑屏
         if title_item and (title_options or {}).get("background_mode") != "color":
@@ -1431,6 +1811,10 @@ def main(argv=None):
     parser.add_argument('--backend', default=CFG.get("backend", "frame"),
                         help='渲染后端: frame（MoviePy 逐帧，支持视频/动画）| ffmpeg（滤镜链，仅图片，更快）'
                              f' (config.yaml: backend = {CFG.get("backend", "frame")})')
+    parser.add_argument('--visual-report', dest='visual_report', action='store_true',
+                        help='输出画面重复（pHash）与风格离群报告（默认关）')
+    parser.add_argument('--contact-sheet', dest='contact_sheet', action='store_true',
+                        help='生成选片核对图：全片总览 + 每格候选对比（默认关）')
     parser.add_argument('--preview', action='store_true',
                         help='只做选片与广告过滤，输出预览（output/preview/index.html + clips_preview.mp4），不渲染成片')
     parser.add_argument('--gen-script', dest='gen_script', action='store_true',
@@ -1786,6 +2170,8 @@ def main(argv=None):
         audio_spec_path=AUDIO_SPEC_PATH,
         audio_llm=AUDIO_LLM_CFG,
         clip_llm=CLIP_LLM,
+        contact_sheet=args.contact_sheet,
+        visual_report=args.visual_report,
         script_only=args.gen_script,
         **SWITCH_OPTIONS,
     )

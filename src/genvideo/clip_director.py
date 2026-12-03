@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from genvideo.audio.llm import LLMConfig, chat
@@ -28,10 +29,18 @@ from genvideo.utils.clip_utils import (
     split_description,
 )
 
-# 每格交给模型重排的候选条数
+# 每格交给模型重排的候选条数：不随上下文收缩（缩窗口实测掉分，见 _plan_blocks）
 TOP_K = 8
-# 每次请求带几格（42 格 ≈ 6 次请求）
-GRID_BATCH = 8
+# 一次请求的输入预算（估算 token）。装不下就分批，绝不缩每格候选数——
+# 实测窗口 8→5 会让顶1 掉 0.15~0.25 分，而多批一次的代价只是多几次调用。
+# 45k 是保守值：单批再大，模型漏格/串号的概率会上升（注意力问题，不是容量问题）。
+INPUT_TOKEN_BUDGET = 45000
+# 没有真实 tokenizer 时的估算：中文约 1.5 字符一个 token（偏保守，宁可提前缩窗口）
+CHARS_PER_TOKEN = 1.5
+# 每次请求带几格：0 = 一次选完（装不下才自动分批）
+GRID_BATCH = 0
+# 一次选失败（输出坏 / 截断）时的降级批大小：固定值，避免依赖可配置项绕成死循环
+FALLBACK_BATCH = 8
 # 提示词里的文本截断（太长会挤掉候选）
 TEXT_LIMIT = 120
 # 四段式描述的字段顺序（与 semantic-video 的写法一致）
@@ -46,8 +55,10 @@ DEFAULT_PROMPT: Dict[str, Any] = {
     "description_fallback_limit": 60,
     # 候选行附带哪些库内事实（列表即白名单，按这里顺序输出）
     "fields": ["type", "shot", "framing", "movement", "light", "text", "audio"],
-    # 库容摘要：策略层据此只提库里真有的画面
-    "library_digest": {"films": 8, "tags": 6},
+    # 全库能力画像：纯统计，不额外调用模型；策略层据此只提库里真有的画面。
+    #   combos     给多少条「标签组合」分布（夜景中景、人物夜景这类）
+    #   rare_below 覆盖率低于它的标签归入「稀有」，避免把长尾当成主力
+    "library_profile": {"combos": 6, "rare_below": 0.01},
 }
 
 # 角色与规则见 prompts/visual_strategy.md（改文件即可，不用动代码）
@@ -61,7 +72,7 @@ def direct_texts(
     texts: Sequence[str],
     script_text: str,
     llm_config: LLMConfig,
-    chat_fn: Callable = chat,
+    chat_fn: Callable = partial(chat, label="视觉策略"),
     prompt_config: Optional[Mapping[str, Any]] = None,
     library: Optional[Sequence[ClipInfo]] = None,
 ) -> Tuple[List[str], List[Dict[str, Any]], str]:
@@ -80,7 +91,7 @@ def direct_texts(
         return list(texts), [], ""
 
     config = prompt_config or DEFAULT_PROMPT
-    digest = library_digest(library, config) if library else ""
+    digest = library_profile(library, config) if library else ""
     messages = [
         {"role": "system", "content": _STRATEGY_SYSTEM},
         {
@@ -112,11 +123,76 @@ def direct_texts(
     return augmented, sections, design
 
 
+def _estimate_tokens(chars: int) -> int:
+    """按字符估算 token 数（没有 tokenizer 依赖时用，偏保守）"""
+    return int(chars / CHARS_PER_TOKEN)
+
+
+def _plan_blocks(
+    texts: Sequence[str],
+    candidates: Sequence[Sequence[Tuple[ClipInfo, float]]],
+    count: int,
+    top_k: int,
+    batch: int,
+    config: Mapping[str, Any],
+) -> List[Tuple[List[int], int]]:
+    """
+    决定发几次请求、每次带哪些格子。
+
+    默认一次选完；按预算估算装不下就按格切批，**每格候选数始终是 top_k**。
+    早先的做法是缩窗口换取「一次选完」，但消融显示缩窗口会掉分
+    （顶1 8→5 掉 0.15~0.25），而多一次调用的代价小得多，所以改成只分批。
+
+    格子必须全选（漏一格就回退向量顺序），候选只是参考，因此调整的是「批」不是「格」。
+
+    参数:
+        texts (Sequence[str]): 每格字幕
+        candidates (Sequence): 每格候选
+        count (int): 要处理的格子数
+        top_k (int): 每格候选上限
+        batch (int): >0 时按调用方指定的分批，<=0 表示一次选完
+        config (Mapping): 提示词载荷
+
+    返回:
+        list[(格子下标列表, 该批每格候选数)]: 每次请求对应一项
+    """
+    if batch > 0:
+        return [
+            (list(range(start, min(start + batch, count))), top_k)
+            for start in range(0, count, batch)
+        ]
+
+    whole = list(range(count))
+    fixed = len(_RERANK_SYSTEM)
+    body = _rerank_body(texts, candidates, whole, top_k, config)
+    tokens = _estimate_tokens(fixed + len(body))
+    if tokens <= INPUT_TOKEN_BUDGET:
+        print(
+            f"  选片重排: 一次选完 {count} 格（每格 {top_k} 个候选，"
+            f"输入约 {tokens / 1000:.1f}k tokens）"
+        )
+        return [(whole, top_k)]
+
+    # 装不下就分批，绝不缩每格候选数：实测窗口 8 → 5 会让顶1 掉 0.15~0.25 分，
+    # 而全局一次选相对分批在噪声内没有收益（四格消融见 evals 说明）
+    ratio = INPUT_TOKEN_BUDGET / max(tokens, 1)
+    size = max(1, int(count * ratio))
+    batches = [
+        (list(range(start, min(start + size, count))), top_k)
+        for start in range(0, count, size)
+    ]
+    print(
+        f"  选片重排: 一次装不下（{tokens / 1000:.1f}k tokens 超预算），"
+        f"改分 {len(batches)} 批（每批 {size} 格，每格仍是 {top_k} 个候选）"
+    )
+    return batches
+
+
 def rerank_candidates(
     texts: Sequence[str],
     candidates: Sequence[Sequence[Tuple[ClipInfo, float]]],
     llm_config: LLMConfig,
-    chat_fn: Callable = chat,
+    chat_fn: Callable = partial(chat, label="选片重排"),
     top_k: int = TOP_K,
     batch: int = GRID_BATCH,
     library: Optional[Mapping[str, ClipInfo]] = None,
@@ -136,20 +212,28 @@ def rerank_candidates(
         return picks
 
     config = prompt_config or DEFAULT_PROMPT
-    for start in range(0, count, batch):
-        block = list(range(start, min(start + batch, count)))
+    for block, window in _plan_blocks(texts, candidates, count, top_k, batch, config):
         messages = [
             {"role": "system", "content": _RERANK_SYSTEM},
-            {"role": "user", "content": _rerank_body(texts, candidates, block, top_k, config)},
+            {"role": "user", "content": _rerank_body(texts, candidates, block, window, config)},
         ]
         reply = chat_fn(messages, llm_config)
         document = _load_json(reply, "选片重排")
         raw_picks = document.get("picks")
+        first = block[0] + 1
+        last = block[-1] + 1
         if not isinstance(raw_picks, list):
-            print(f"  选片重排: 第 {start + 1}-{block[-1] + 1} 格没有 picks，保留向量顺序")
+            print(f"  选片重排: 第 {first}-{last} 格没有 picks，保留向量顺序")
             continue
+        # 本次请求里模型实际「看得见」的编号：每格窗口的并集。编号形如 4-145，
+        # 是可枚举的，所以模型完全可能凭空写出一个库里恰好存在的编号——那种不算选择，
+        # 是幻觉，必须丢掉（否则它绕过了检索，直接替我们决定用哪条）
+        visible = {
+            clip.clip_id for index in block for clip, _ in candidates[index][:window]
+        }
         valid = 0
-        outside = 0
+        borrowed = 0     # 借用了别格窗口里的候选（模型有权跨格挑选）
+        dropped = 0      # 本次请求没出现过：编造或越过 Top-K 边界，一律丢弃
         for item in raw_picks:
             if not isinstance(item, dict):
                 continue
@@ -158,17 +242,37 @@ def rerank_candidates(
                 continue
             index = block[number - 1]
             choice = str(item.get("clip") or "").strip().lstrip("#＃").strip()
-            ranked = candidates[index]
-            known = {clip.clip_id for clip, _ in ranked}
-            if choice not in known and not (library and choice in library):
-                continue
-            if choice not in {clip.clip_id for clip, _ in ranked[:top_k]}:
-                outside += 1
+            own = {clip.clip_id for clip, _ in candidates[index][:window]}
+            if choice not in own:
+                # 只有「本次请求里真的出现过」的编号才可用：Top-K 是边界，
+                # 本格榜单排第 9 条的素材没给模型看过，不因为它恰好存在就采纳
+                if choice in visible:
+                    borrowed += 1
+                else:
+                    dropped += 1
+                    print(
+                        f"  选片重排: 格 {index + 1} 的 {choice} 没出现在本次请求的候选里，丢弃"
+                    )
+                    continue
             picks[index] = choice
             valid += 1
+        notes = []
+        if borrowed:
+            notes.append(f"跨格借用 {borrowed}")
+        if dropped:
+            notes.append(f"越界丢弃 {dropped}")
         print(
-            f"  选片重排: 第 {start + 1}-{block[-1] + 1} 格，采纳 {valid}/{len(block)} 条模型选择"
-            + (f"（其中 {outside} 条来自候选之外）" if outside else "")
+            f"  选片重排: 第 {first}-{last} 格，采纳 {valid}/{len(block)} 条模型选择"
+            + (f"（{'，'.join(notes)}）" if notes else "")
+        )
+
+    # 一次选失败（输出坏 / 截断）时整片都没有选择，代价比分批大得多：
+    # 退回分批再试一次，失败面就从「整片」缩小到「一批」
+    if not picks and batch <= 0 and count > FALLBACK_BATCH:
+        print(f"  选片重排: 一次选没有拿到任何选择，改按 {FALLBACK_BATCH} 格分批重试")
+        return rerank_candidates(
+            texts, candidates, llm_config, chat_fn=chat_fn, top_k=top_k,
+            batch=FALLBACK_BATCH, library=library, prompt_config=prompt_config,
         )
     return picks
 
@@ -331,51 +435,92 @@ def clip_facts(clip: ClipInfo, prompt_config: Optional[Mapping[str, Any]] = None
     return " | ".join(items)
 
 
-def library_digest(
+def library_profile(
     clips: Sequence[ClipInfo],
     prompt_config: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """
-    库容摘要：可用切片数 / 影片数 / 内容构成 / 各维度标签 top-N / 主要影片。
+    全库能力画像：整个库实际有什么画面，纯统计（不调用模型、不受影片数影响）。
 
-    策略层看不到库的时候只能凭空写 intent，写出来的画面检索不到，白排一段。
+    之前给策略层的是「切片最多的 8 部片名」——库一大就代表不了整体，还会把
+    「某部片镜头多」误当成「库里这类画面多」。这里换成能力维度：
+
+        每个维度列全（景别/光线/情绪…都只有几个到十几个值），带覆盖率；
+        给出标签组合分布（夜景+中景这种真正决定可检索性的组合）；
+        单列稀有与缺失，避免策略层把长尾当主力写进 intent。
+
+    参数:
+        clips (Sequence[ClipInfo]): 可用切片
+        prompt_config (Mapping): media.database.prompt；读 library_profile 段
+
+    返回:
+        str: 画像文本（空库返回空串）
     """
     if not clips:
         return ""
     config = prompt_config or DEFAULT_PROMPT
-    digest_config = config.get("library_digest") or DEFAULT_PROMPT["library_digest"]
-    films_limit = int(digest_config.get("films") or 0)
-    tags_limit = int(digest_config.get("tags") or 0)
+    profile_config = config.get("library_profile") or DEFAULT_PROMPT["library_profile"]
+    combo_limit = max(int(profile_config.get("combos") or 0), 0)
+    rare_below = float(profile_config.get("rare_below") or 0.0)
 
-    lines = [f"可用切片 {len(clips)} 条，来自 {len({clip.video_id for clip in clips})} 部影片。"]
+    total = len(clips)
+    films = len({clip.video_id for clip in clips})
+    lines = [f"可用切片 {total} 条，来自 {films} 部影片（以下统计覆盖全部切片）。"]
 
     content_counts: Dict[str, int] = {}
     for clip in clips:
         label = CONTENT_LABELS.get(clip.content or "", clip.content or "未知")
         content_counts[label] = content_counts.get(label, 0) + 1
     ranked_content = sorted(content_counts.items(), key=lambda item: -item[1])
-    lines.append("内容构成：" + "、".join(f"{name} {count}" for name, count in ranked_content))
+    lines.append(
+        "内容构成："
+        + "、".join(f"{name} {count}({count / total:.0%})" for name, count in ranked_content)
+    )
 
-    for dimension in ("景别", "光线", "情绪"):
+    dimension_names = ("景别", "运镜", "光线", "色调", "内容", "动态", "情绪", "字幕")
+    rare: List[str] = []
+    for dimension in dimension_names:
         counts: Dict[str, int] = {}
         for clip in clips:
             for name in _tag_names(clip, dimension):
                 counts[name] = counts.get(name, 0) + 1
         if not counts:
             continue
-        ranked = sorted(counts.items(), key=lambda item: -item[1])[: max(tags_limit, 1)]
-        lines.append(f"{dimension}：" + "、".join(f"{name} {count}" for name, count in ranked))
+        ranked = sorted(counts.items(), key=lambda item: -item[1])
+        shown = []
+        for name, count in ranked:
+            share = count / total
+            if share < rare_below:
+                rare.append(f"{name}({share:.1%})")
+                continue
+            shown.append(f"{name} {count}({share:.0%})")
+        if shown:
+            lines.append(f"{dimension}：" + "、".join(shown))
 
-    if films_limit > 0:
-        film_counts: Dict[str, int] = {}
+    # 组合分布：单看「119 个夜景」「326 个中景」并不等于有足够的「夜景中景」
+    for left, right in (("景别", "光线"), ("内容", "光线")):
+        combos: Dict[str, int] = {}
         for clip in clips:
-            name = clip.video_name or "未知影片"
-            film_counts[name] = film_counts.get(name, 0) + 1
-        ranked_films = sorted(film_counts.items(), key=lambda item: -item[1])[:films_limit]
+            lefts = _tag_names(clip, left)
+            rights = _tag_names(clip, right)
+            for one in lefts:
+                for other in rights:
+                    key = f"{one}{other}"
+                    combos[key] = combos.get(key, 0) + 1
+        if not combos or combo_limit <= 0:
+            continue
+        ranked = sorted(combos.items(), key=lambda item: -item[1])[:combo_limit]
         lines.append(
-            "主要影片（切片数）："
-            + "、".join(f"{name} ({count})" for name, count in ranked_films)
+            f"{left}×{right}："
+            + "、".join(f"{name} {count}" for name, count in ranked)
         )
+
+    # 时长：决定一个 intent 能写成「一个长镜头」还是「一组短切」
+    for need in (5.0, 15.0, 30.0):
+        cover = sum(1 for clip in clips if clip.duration >= need) / total
+        lines.append(f"时长：能用满 {need:.0f}s 的 {cover:.0%}")
+    if rare:
+        lines.append("稀有（占比很低，别当主力）：" + "、".join(rare[:12]))
     return "\n".join(lines)
 
 
@@ -454,7 +599,7 @@ __all__ = [
     "clip_facts",
     "describe_for_prompt",
     "direct_texts",
-    "library_digest",
+    "library_profile",
     "materials_of",
     "rerank_candidates",
 ]

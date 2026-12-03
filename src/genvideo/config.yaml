@@ -136,8 +136,13 @@ media:
       #   light=光线色调 | text=文字占比 | audio=源声 | tags=内容/动态/情绪标签
       # 【现象】候选行太长把描述挤掉 → 删掉几项
       fields: [type, shot, framing, movement, light, text, audio]
-      # 【现象】模型老想用库里没有的画面 → 把 films 调大（多看几部片名）
-      library_digest: {films: 8, tags: 6}
+      # 全库能力画像（纯统计，不额外调用模型）：内容构成 / 各维度覆盖率 /
+      # 标签组合分布 / 时长 / 稀有项，让策略层只写库里真有的画面
+      library_profile:
+        # 给几组「景别×光线、内容×光线」的组合分布
+        combos: 6
+        # 覆盖率低于它的标签归入「稀有」，避免把长尾当主力
+        rare_below: 0.01
 
     # 【现象】画面预检很慢 → 调小 default_frames（40 → 20）
     # 【现象】漏掉广告/文字卡 → 调大 default_frames，或把 clean_text_score 调小

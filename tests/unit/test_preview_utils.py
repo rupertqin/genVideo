@@ -14,6 +14,8 @@ import pytest
 from genvideo.utils import preview_utils
 from genvideo.utils.clip_utils import ClipInfo
 from genvideo.utils.preview_utils import (
+    _card,
+    _summary_block,
     PreviewItem,
     PreviewSkipped,
     build_preview,
@@ -157,3 +159,35 @@ class TestChosenClipLog:
         _log_chosen_clip(0, 1, 0.0, 1.0, {"clip": clip, "score": 0.5, "looped": True})
         out = capsys.readouterr().out
         assert "…" in out and "循环填充" in out
+
+
+class TestUsageSummary:
+    """预览页底部的素材使用总结：复用、影片数、接续片段"""
+
+    @staticmethod
+    def _item(index, clip_id="57-71", film="伊万", extra=()):
+        return PreviewItem(
+            index=index, total=3, start=index * 5.0, end=index * 5.0 + 5,
+            clip_path="", clip_id=clip_id, score=0.9, film=film, content="",
+            source_duration=16.0, looped=False, description="", text="t",
+            extra_shots=extra,
+        )
+
+    def test_reports_reuse(self):
+        block = _summary_block([self._item(0), self._item(1)])
+        assert "2 格 2 镜" in block
+        assert "57-71 × 2" in block and "重复 1 处" in block
+
+    def test_reports_no_reuse(self):
+        block = _summary_block([self._item(0), self._item(1, "4-418", "28年后")])
+        assert "没有切片被重复使用" in block
+        assert "2 条不同切片" in block
+
+    def test_counts_extra_shots_and_films(self):
+        item = self._item(0, extra=(("4-418", "28年后"),))
+        block = _summary_block([item])
+        assert "1 格 2 镜" in block and "2 部影片" in block
+
+    def test_card_shows_extra_film(self):
+        page = _card(self._item(0, extra=(("4-418", "28年后"),)))
+        assert "接续" in page and "28年后" in page

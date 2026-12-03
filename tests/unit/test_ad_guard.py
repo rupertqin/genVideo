@@ -26,7 +26,7 @@ def _clip(content="b_roll", text_score=None, duration=8.0):
 def _patch(monkeypatch, frames=3, card=False, lines=None):
     """把抽帧 / OCR / 关键词 / 文字卡判定换成可观测的假实现"""
     calls = {}
-    payload = lines or (("提示文字", 0.5, 0.5, 0.2, 0.04),)
+    payload = (("提示文字", 0.5, 0.5, 0.2, 0.04),) if lines is None else lines
 
     def fake_sample(clip, max_frames, end=None):
         calls["max_frames"] = max_frames
@@ -158,6 +158,32 @@ class TestSubtitleBand:
         _patch(monkeypatch, lines=(self._line(0.5),))
         verdict = AdScanner(cache_path=None, max_frames=40).check(_clip(content="b_roll"))
         assert verdict.subtitle_band == 0.0
+
+
+class TestTextLines:
+    """演职员表这类「字多但笔画细」的画面：像素占比很低，只能靠 OCR 行数识别"""
+
+    def test_reports_line_count(self, monkeypatch):
+        lines = tuple((f"演职员{i}", 0.5, 0.5 + i * 0.01, 0.8, 0.01) for i in range(12))
+        _patch(monkeypatch, lines=lines)
+        verdict = AdScanner(cache_path=None, max_frames=40).check(
+            _clip(content="b_roll", text_score=0.03)
+        )
+        assert verdict.text_lines == 12
+
+    def test_clean_frame_has_no_lines(self, monkeypatch):
+        _patch(monkeypatch, lines=())
+        verdict = AdScanner(cache_path=None, max_frames=40).check(_clip(content="b_roll"))
+        assert verdict.text_lines == 0
+
+    def test_lines_survive_cache(self, monkeypatch, tmp_path):
+        lines = tuple((f"字幕{i}", 0.5, 0.5, 0.8, 0.02) for i in range(9))
+        _patch(monkeypatch, lines=lines)
+        AdScanner(cache_path=str(tmp_path / "ad.json"), max_frames=40).check(
+            _clip(content="b_roll", text_score=0.01)
+        )
+        again = AdScanner(cache_path=str(tmp_path / "ad.json"), max_frames=40)
+        assert again.check(_clip(content="b_roll", text_score=0.01)).text_lines == 9
 
 
 class TestCache:
