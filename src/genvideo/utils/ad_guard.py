@@ -15,30 +15,43 @@
 判据见 is_text_card——按 OCR 行的位置判断，比"画面暗、文字占比小"这类像素阈值稳，
 普通夜景里的亮点不会被误判成文字。
 
-只做判定，不做替换：命中后如何改选由调用方决定（见 generate._pick_candidate）。
+底部字幕带：同一批 OCR 行还能量出「贴底文字从画面哪个高度开始」，供渲染时裁掉
+烧进画面的硬字幕（见 AdVerdict.subtitle_band）。库里的 lower_text_score 只说明
+「底部有字」，说不出字占多高；同一部电影里有的镜头有字幕、有的没有，也只能逐镜头测。
+
+只做判定，不做替换：命中后如何改选、要不要裁字幕，由调用方决定
+（见 generate._pick_candidate 与 generate._subtitle_trim）。
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import statistics
 import tempfile
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from genvideo.utils.clip_utils import ClipInfo
 
 AD_CACHE_NAME = "ad_checks.json"
 
-# 关键词表 / 判定规则版本：改动时递增，让旧缓存失效（v3 起抽帧预算随库内事实变化）
-KEYWORD_VERSION = "3"
+# 关键词表 / 判定规则版本：改动时递增，让旧缓存失效
+#   v3 起抽帧预算随库内事实变化；v4 起缓存里多带底部字幕带高度；
+#   v5 起关键帧稀疏的切片改为整段解码补样（旧缓存是单帧结论，必须重算）
+KEYWORD_VERSION = "5"
 
 # 单切片最多抽多少帧（关键帧过多时抽稀）
 MAX_FRAMES = 40
 
+# 关键帧少于这个数就整段解码补样：一帧既判不了广告，也量不准字幕带
+SPARSE_SAMPLES = 4
+# 补样时取几帧（时间等距，覆盖整段而不是集中在开头）
+SPREAD_TARGET = 6
+
 # 抽帧预算默认值：与 config.yaml 的 media.database.ad_check 同源。
 # 库内已判定「干净空镜」的切片（content=b_roll 且文字占比很低）不需要 40 帧去查文字卡，
-# 但广告关键词检测照跑——文字覆盖检测与广告识别是两件事。
+# 但广告关键词检测照跑——画面文字检测与广告识别是两件事。
 DEFAULT_AD_CHECK: Dict[str, Any] = {
     "clean_broll_frames": 8,
     "default_frames": MAX_FRAMES,
@@ -69,8 +82,17 @@ CARD_LINES_CENTER_Y = (0.12, 0.86)    # 多行卡：每行中心 y 的范围（�
 CARD_SINGLE_CENTER_X = 0.18           # 单行卡：中心离中线不超过该比例
 CARD_SINGLE_CENTER_Y = (0.25, 0.75)
 
-# (文字, 中心 x, 中心 y, 宽度)：按画面宽高归一化，y 从上往下
-OcrLine = Tuple[str, float, float, float]
+# (文字, 中心 x, 中心 y, 宽度, 高度)：按画面宽高归一化，y 从上往下
+OcrLine = Tuple[str, float, float, float, float]
+
+# 底部字幕判定：文字中心落在这条线以下就算「贴底」
+SUBTITLE_ZONE_TOP = 0.78
+# 命中帧不足这个比例不裁（偶尔闪一行说明不是对白字幕）
+SUBTITLE_MIN_SHARE = 0.5
+# 裁切上限：再高就切到画面主体了
+SUBTITLE_MAX_BAND = 0.25
+# 小于这个比例不值得裁（0.02 = 1080p 的 22px）
+SUBTITLE_MIN_BAND = 0.02
 
 
 @dataclass
@@ -81,6 +103,8 @@ class AdVerdict:
     hits: Tuple[str, ...] = ()
     frames: int = 0
     is_card: bool = False
+    # 底部字幕带高度占画面高度的比例（0 = 没测到贴底文字）
+    subtitle_band: float = 0.0
 
 
 def normalize_text(text: str) -> str:
@@ -126,7 +150,7 @@ def is_text_card(lines: Sequence[OcrLine]) -> bool:
     if not lines:
         return False
     single = len(lines) == 1
-    for _, center_x, center_y, width in lines:
+    for _, center_x, center_y, width, _height in lines:
         if width > CARD_LINE_MAX_WIDTH:
             return False
         if not CARD_LINES_CENTER_Y[0] <= center_y <= CARD_LINES_CENTER_Y[1]:
@@ -139,6 +163,50 @@ def is_text_card(lines: Sequence[OcrLine]) -> bool:
             if not CARD_SINGLE_CENTER_Y[0] <= center_y <= CARD_SINGLE_CENTER_Y[1]:
                 return False
     return True
+
+
+def frame_subtitle_band(lines: Sequence[OcrLine]) -> float:
+    """
+    这一帧要裁掉多少才盖住贴底文字：贴底行里最靠上的那条，其顶边距画面底部的比例。
+
+    参数:
+        lines (Sequence[OcrLine]): ocr_lines 的结果
+
+    返回:
+        float: 0~1；0 表示这一帧底部没有文字
+    """
+    tops = [
+        center_y - height / 2
+        for _, _center_x, center_y, _width, height in lines
+        if center_y >= SUBTITLE_ZONE_TOP
+    ]
+    if not tops:
+        return 0.0
+    return min(1.0, max(0.0, 1.0 - min(tops)))
+
+
+def subtitle_band(bands: Sequence[float]) -> float:
+    """
+    多帧的字幕带比例 → 该切片的值。
+
+    命中帧不足 SUBTITLE_MIN_SHARE 就当没有：偶尔一帧的贴底字（片名、地点条）不值得
+    为整段裁画面；命中够多时取中位数，避免某一帧的误识别（底部招牌）把画面裁穿。
+
+    参数:
+        bands (Sequence[float]): 每帧的比例（0 = 该帧没有贴底文字）
+
+    返回:
+        float: 0 或 0.02~0.25 之间的比例
+    """
+    if not bands:
+        return 0.0
+    hits = [band for band in bands if band > 0]
+    if not hits or len(hits) < len(bands) * SUBTITLE_MIN_SHARE:
+        return 0.0
+    band = statistics.median(hits)
+    if band < SUBTITLE_MIN_BAND:
+        return 0.0
+    return min(band, SUBTITLE_MAX_BAND)
 
 
 def _thin_frames(frames: list, max_frames: int) -> list:
@@ -174,10 +242,12 @@ def sample_frames(
     end: Optional[float] = None,
 ) -> list:
     """
-    从源视频的 [clip.start, end) 抽帧，只解关键帧。
+    从源视频的 [clip.start, end) 抽帧：优先只解关键帧，关键帧太稀时整段解码补样。
 
     广告插播一般自带独立关键帧，按关键帧取样既能覆盖广告，又省掉 4K 源的全帧解码
-    （每秒 24~30 帧里只解 1 帧）。片段比一个 GOP 还短时退回解一帧中点。
+    （每秒 24~30 帧里只解 1 帧）。但 x265 的长 GOP 会让一个 7 秒镜头只有 1 个关键帧，
+    单帧既判不了广告也量不出字幕带（一帧碰巧在字幕间隙就会漏判），所以关键帧少于
+    ``SPARSE_SAMPLES`` 时改为整段解码、按时间等距取 ``SPREAD_TARGET`` 帧。
 
     参数:
         clip (ClipInfo): 切片
@@ -191,29 +261,80 @@ def sample_frames(
     if stop <= clip.start or max_frames <= 0:
         return []
 
-    import av
-
-    frames: list = []
-    with av.open(clip.video_path) as container:
-        if not container.streams.video:
-            return []
-        stream = container.streams.video[0]
-        stream.codec_context.skip_frame = "NONKEY"
-        time_base = float(stream.time_base)
-        container.seek(int(clip.start * 1_000_000), backward=True)
-        for frame in container.decode(stream):
-            if frame.pts is None:
-                continue
-            moment = float(frame.pts * time_base)
-            if moment < clip.start:
-                continue
-            if moment >= stop:
-                break
-            frames.append(frame.to_image())
-
+    frames = _key_frames(clip.video_path, clip.start, stop)
+    if len(frames) < SPARSE_SAMPLES:
+        spread = _spread_frames(
+            clip.video_path, clip.start, stop, min(max_frames, SPREAD_TARGET)
+        )
+        if spread:
+            return spread
     if not frames:
         frames = _decode_at(clip.video_path, clip.start + (stop - clip.start) / 2)
     return _thin_frames(frames, max_frames)
+
+
+def _key_frames(video_path: str, start: float, stop: float) -> list:
+    """只解关键帧（最快的取样方式）"""
+    import av
+
+    frames: list = []
+    try:
+        with av.open(video_path) as container:
+            if not container.streams.video:
+                return []
+            stream = container.streams.video[0]
+            stream.codec_context.skip_frame = "NONKEY"
+            time_base = float(stream.time_base)
+            container.seek(int(start * 1_000_000), backward=True)
+            for frame in container.decode(stream):
+                if frame.pts is None:
+                    continue
+                moment = float(frame.pts * time_base)
+                if moment < start:
+                    continue
+                if moment >= stop:
+                    break
+                frames.append(frame.to_image())
+    except Exception:
+        return []
+    return frames
+
+
+def _spread_frames(video_path: str, start: float, stop: float, count: int) -> list:
+    """
+    整段解码后按时间等距取 ``count`` 帧（关键帧稀疏时的补样）。
+
+    单遍解码：每帧只在跨过下一个目标时间点时才转成图片，避免 4K 源反复 seek。
+    """
+    if count <= 0 or stop <= start:
+        return []
+    import av
+
+    span = stop - start
+    targets = [start + span * (index + 0.5) / count for index in range(count)]
+    cursor = 0
+    picked: list = []
+    try:
+        with av.open(video_path) as container:
+            if not container.streams.video:
+                return []
+            stream = container.streams.video[0]
+            time_base = float(stream.time_base)
+            container.seek(int(start * 1_000_000), backward=True)
+            for frame in container.decode(stream):
+                if frame.pts is None:
+                    continue
+                moment = float(frame.pts * time_base)
+                if moment < start:
+                    continue
+                if moment >= stop:
+                    break
+                while cursor < len(targets) and moment >= targets[cursor]:
+                    picked.append(frame.to_image())
+                    cursor += 1
+    except Exception:
+        return picked
+    return picked
 
 
 def ocr_lines(image) -> Tuple[OcrLine, ...]:
@@ -226,7 +347,7 @@ def ocr_lines(image) -> Tuple[OcrLine, ...]:
         image (PIL.Image.Image): 待识别帧
 
     返回:
-        tuple[OcrLine, ...]: (文字, 中心 x, 中心 y, 宽度)
+        tuple[OcrLine, ...]: (文字, 中心 x, 中心 y, 宽度, 高度)
 
     异常:
         RuntimeError: 未安装 pyobjc-framework-Vision
@@ -266,6 +387,7 @@ def ocr_lines(image) -> Tuple[OcrLine, ...]:
                     float(origin.x + size.width / 2),
                     float(1.0 - (origin.y + size.height / 2)),
                     float(size.width),
+                    float(size.height),
                 )
             )
         return tuple(lines)
@@ -344,7 +466,7 @@ class AdScanner:
 
     def check(self, clip: ClipInfo, need: Optional[float] = None) -> AdVerdict:
         """
-        判定切片是否含广告文字 / 是不是只有居中文字的文字卡。
+        判定切片是否含广告文字 / 是不是只有居中文字的文字卡 / 底部字幕带多高。
 
         文字卡判定优先用库内事实（content=title_card 直接算卡；content=b_roll 且
         文字占比很低直接不算卡），省掉无谓的位置判定；**广告关键词检测照常执行**。
@@ -367,6 +489,7 @@ class AdScanner:
                 tuple(cached.get("hits") or ()),
                 int(cached.get("frames") or 0),
                 bool(cached.get("card")),
+                float(cached.get("band") or 0.0),
             )
 
         budget = self._frame_budget(clip)
@@ -374,6 +497,7 @@ class AdScanner:
         frames = sample_frames(clip, budget, end=end)
         texts = []
         card_frames = 0
+        bands: List[float] = []
         # 库内事实能直接下结论时不再逐帧判卡（广告词仍逐帧 OCR）
         known_card = (clip.content or "") == "title_card"
         known_clean = (clip.content or "") == "b_roll" and (
@@ -384,9 +508,12 @@ class AdScanner:
             texts.append("\n".join(line[0] for line in lines))
             if not known_clean and not known_card and is_text_card(lines):
                 card_frames += 1
+            # 字幕带要逐帧量：库内 lower_text_score 只说「底部有字」，说不出多高
+            bands.append(frame_subtitle_band(lines))
         hits = match_ad_words(texts)
         # 过半画面都是文字卡才算：片段里偶尔闪一下标题卡不影响使用
         is_card = known_card or (bool(frames) and card_frames * 2 >= len(frames))
+        band = subtitle_band(bands)
         self.frames += len(frames)
         self.checked += 1
         if frames:
@@ -395,6 +522,7 @@ class AdScanner:
                 "card": is_card,
                 "hits": list(hits),
                 "frames": len(frames),
+                "band": round(band, 4),
             }
             try:
                 _save_cache(self.cache_path, self._cache)
@@ -403,4 +531,4 @@ class AdScanner:
                 if not self._save_warned:
                     print(f"提示: 广告判定缓存写入失败（{exc}），本次不缓存，继续生成")
                     self._save_warned = True
-        return AdVerdict(bool(hits), hits, len(frames), is_card)
+        return AdVerdict(bool(hits), hits, len(frames), is_card, band)

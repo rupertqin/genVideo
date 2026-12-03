@@ -3,6 +3,8 @@ ad_guard.AdScanner 的单元测试：抽帧预算随库内事实变化，但广�
 
 抽帧 / OCR / 关键词匹配全部用假实现注入，不依赖视频文件与 macOS Vision。
 """
+import pytest
+
 from genvideo.utils import ad_guard
 from genvideo.utils.ad_guard import AdScanner
 from genvideo.utils.clip_utils import ClipInfo
@@ -21,16 +23,17 @@ def _clip(content="b_roll", text_score=None, duration=8.0):
     )
 
 
-def _patch(monkeypatch, frames=3, card=False):
+def _patch(monkeypatch, frames=3, card=False, lines=None):
     """把抽帧 / OCR / 关键词 / 文字卡判定换成可观测的假实现"""
     calls = {}
+    payload = lines or (("提示文字", 0.5, 0.5, 0.2, 0.04),)
 
     def fake_sample(clip, max_frames, end=None):
         calls["max_frames"] = max_frames
         return [object()] * frames
 
     def fake_ocr(image):
-        return (("提示文字", 0.5, 0.5, 0.2),)
+        return payload
 
     monkeypatch.setattr(ad_guard, "sample_frames", fake_sample)
     monkeypatch.setattr(ad_guard, "ocr_lines", fake_ocr)
@@ -109,6 +112,54 @@ class TestVerdicts:
         assert verdict.is_card is True
 
 
+class TestSubtitleBand:
+    """底部字幕带：用 OCR 行位置量「该裁掉多高」，库里的 lower_text_score 说不出这个"""
+
+    @staticmethod
+    def _line(center_y, height=0.04, text="对白"):
+        return (text, 0.5, center_y, 0.6, height)
+
+    def test_frame_band_measures_top_edge(self):
+        # 贴底字幕：中心 0.92、高 0.04 → 顶边 0.90 → 要裁掉 10%
+        assert ad_guard.frame_subtitle_band([self._line(0.92)]) == pytest.approx(0.10)
+
+    def test_frame_without_bottom_text(self):
+        assert ad_guard.frame_subtitle_band([self._line(0.5)]) == 0.0
+
+    def test_frame_band_takes_highest_bottom_line(self):
+        band = ad_guard.frame_subtitle_band(
+            [self._line(0.90), self._line(0.96)]
+        )
+        assert band == pytest.approx(0.12)   # 0.90 - 0.02 = 0.88 → 裁 12%
+
+    def test_majority_required(self):
+        """只有零星一帧有贴底字（片名/地点条），不裁"""
+        assert ad_guard.subtitle_band([0.10, 0.0, 0.0, 0.0]) == 0.0
+
+    def test_majority_uses_median(self):
+        assert ad_guard.subtitle_band([0.10, 0.12, 0.14, 0.0]) == pytest.approx(0.12)
+
+    def test_capped(self):
+        assert ad_guard.subtitle_band([0.4, 0.45, 0.5]) == pytest.approx(
+            ad_guard.SUBTITLE_MAX_BAND
+        )
+
+    def test_tiny_band_ignored(self):
+        assert ad_guard.subtitle_band([0.005, 0.006, 0.007]) == 0.0
+
+    def test_scanner_reports_band(self, monkeypatch):
+        _patch(monkeypatch, lines=(self._line(0.92),))
+        verdict = AdScanner(cache_path=None, max_frames=40).check(
+            _clip(content="b_roll", text_score=0.01)
+        )
+        assert verdict.subtitle_band == pytest.approx(0.10)
+
+    def test_scanner_keeps_crop_when_no_bottom_text(self, monkeypatch):
+        _patch(monkeypatch, lines=(self._line(0.5),))
+        verdict = AdScanner(cache_path=None, max_frames=40).check(_clip(content="b_roll"))
+        assert verdict.subtitle_band == 0.0
+
+
 class TestCache:
     def test_second_check_reuses_cache(self, monkeypatch, tmp_path):
         calls = _patch(monkeypatch)
@@ -121,3 +172,15 @@ class TestCache:
         assert again.cached == 1
         assert verdict.is_ad is True
         assert "max_frames" in calls
+
+    def test_band_survives_cache(self, monkeypatch, tmp_path):
+        _patch(monkeypatch, lines=(("对白", 0.5, 0.92, 0.6, 0.04),))
+        AdScanner(cache_path=str(tmp_path / "ad.json"), max_frames=40).check(
+            _clip(content="b_roll", text_score=0.01)
+        )
+
+        again = AdScanner(cache_path=str(tmp_path / "ad.json"), max_frames=40)
+        verdict = again.check(_clip(content="b_roll", text_score=0.01))
+
+        assert again.cached == 1
+        assert verdict.subtitle_band == pytest.approx(0.10)

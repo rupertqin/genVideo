@@ -1,11 +1,15 @@
 """
-意图驱动的文字覆盖策略
+画面文字过滤（screen_text_filter）
+
+只管「画面里有没有字、有多少字」，不管广告——广告由 ad_guard 抽帧 OCR 判关键词，
+两件事的依据与目的都不同：这里用库里的 `content` / `text_score` 判画面带字的程度，
+是为了观感（解说片的背景不该满屏字幕、界面截图）。
 
 库里 `content`（b_roll / text_overlay / title_card）与 `text_score`（文字占比）是
 CV 规则标好的硬事实，但「带文字的画面」不等于坏素材：新闻、海报、标题卡本来就要字。
 所以不搞一刀切，也不永远降权——由策略层给每段判一个「素材需求」，再按映射处理：
 
-    干净的电影感 B-roll → 文字覆盖硬过滤 / 强降权
+    干净的电影感 B-roll → 画面文字硬过滤 / 强降权
     新闻 / 报道         → 允许字幕
     海报 / 标题卡       → 允许甚至优先 title_card
     普通场景            → 轻度降权
@@ -38,10 +42,10 @@ MATERIAL_LABELS: Dict[str, str] = {
 }
 
 MODE_LABELS: Dict[str, str] = {
-    "hard_filter": "文字覆盖硬过滤",
-    "strong_penalty": "文字覆盖强降权",
-    "soft_penalty": "文字覆盖轻度降权",
-    "allow": "允许文字",
+    "hard_filter": "画面文字硬过滤",
+    "strong_penalty": "画面文字强降权",
+    "soft_penalty": "画面文字轻度降权",
+    "allow": "允许画面文字",
     "prefer": "优先字卡",
     "keep": "不干预",
 }
@@ -49,8 +53,8 @@ MODE_LABELS: Dict[str, str] = {
 # 库里判为「画面带文字」的内容类型（talking_head 不在此列：口播是人物问题，不是文字问题）
 TEXT_HEAVY_CONTENT: Tuple[str, ...] = ("text_overlay", "title_card")
 
-# 默认策略：与 config.yaml 的 media.database.text_policy 同源
-DEFAULT_TEXT_POLICY: Dict[str, Any] = {
+# 默认策略：与 config.yaml 的 media.database.screen_text_filter 同源
+DEFAULT_SCREEN_TEXT_FILTER: Dict[str, Any] = {
     # text_score 的参照值：semantic-video 库里 text_overlay 的中位数（约 0.09），
     # 扣分在参照值处到顶，避免高文字占比的切片被线性扣到负无穷
     "reference_text_score": 0.09,
@@ -77,7 +81,7 @@ DEFAULT_TEXT_POLICY: Dict[str, Any] = {
 
 
 def _section_policy(config: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
-    return config or DEFAULT_TEXT_POLICY
+    return config or DEFAULT_SCREEN_TEXT_FILTER
 
 
 def resolve(material: str, config: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
@@ -86,7 +90,7 @@ def resolve(material: str, config: Optional[Mapping[str, Any]] = None) -> Dict[s
 
     参数:
         material (str): 策略层给的素材需求（不在枚举里时按 unspecified 处理）
-        config (Mapping): media.database.text_policy；None 用内置默认
+        config (Mapping): media.database.screen_text_filter；None 用内置默认
 
     返回:
         dict: {material, mode, weight, filter, boost, reference, max_penalty, threshold}

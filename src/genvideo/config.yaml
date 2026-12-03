@@ -69,57 +69,81 @@ media:
     # 只影响候选排序：该影片没有可用切片（广告过滤/时长不够）时退回正常匹配
     priority_videos: [7, 8]
 
-    # ---- 检索：向量口径 与 FTS 词汇召回（两套索引互不耦合）----
-    retrieval:
-      # v2 = 描述四段 + 镜头/内容事实 + 各维度标签（存 embeddings_v2.npz）
-      # v1 = 只用描述（旧缓存 embeddings.npz，改回 v1 可直接对照旧口径）
-      vector_version: v2
-      # 每格从 units_fts 取多少条词汇候选（0 = 关闭词汇召回，只走向量）
-      fts_recall: 30
-      # RRF 衰减常数：越大，名次之间的加分差距越小
-      rrf_k: 60
-      # FTS 第一名最多能加多少分（量级参考：时长不足惩罚上限 0.1）
-      fts_weight: 0.08
+    # ===== 画面取材调参区（不改也能正常出片）=====
+    # 最常改的两个地方：
+    #   1) 画面里带字的镜头太多/太少 → 下面 screen_text_filter.materials
+    #   2) 人名、地名、物件这类具体词老是命不中 → 下面 retrieval.fts_recall
+    # 每个键都要么不写（用代码默认），要么写成当前生效值；写了就会覆盖代码默认，
+    # 所以以后再改代码里的默认值，不会影响这里已经写下的数。
 
-    # ---- 提示词载荷：喂给模型的信息量（切片的库内事实比描述可信）----
-    prompt:
-      # 描述四段各自能占多少字：动作/叙事是画面核心，额度最大；空字段直接丢
-      description_limits: {场景: 30, 人物: 20, 动作: 40, 叙事: 30}
-      # 不是四段式描述时的兜底额度
-      description_fallback_limit: 60
-      # 候选行附带哪些库内事实（列表即白名单，按此顺序输出）：
-      #   type=内容类型/建议用途 | shot=镜头/节奏 | framing=景别 | movement=运镜
-      #   light=光线色调 | text=文字占比 | audio=源声 | tags=内容/动态/情绪标签
-      fields: [type, shot, framing, movement, light, text, audio]
-      # 策略层提示词里的库容摘要（影片数 / 标签分布），避免索要库里没有的画面
-      library_digest: {films: 8, tags: 6}
-
-    # ---- 意图驱动的文字覆盖策略 ----
-    # 策略层为每段判一个素材需求，再按 materials 映射到 modes 里的处理方式。
-    # text_score 是连续信号：扣分 = weight × max_penalty × min(1, text_score / reference)
-    text_policy:
-      reference_text_score: 0.09   # 库里 text_overlay 的中位文字占比（扣分在此处到顶）
-      max_penalty: 0.12            # 权重 1.0 时最多扣的分
-      filter_threshold: 0.18       # 硬过滤时文字占比红线（content 标成 b_roll 也挡）
+    # ---- 画面文字过滤 screen_text_filter：只管画面里有没有字，不管广告 ----
+    # 【现象】画面里带字幕/带字的镜头太多
+    #   让「干净的电影空镜」段更严 → cinematic_broll 那行的 hard_filter 改 strong_penalty
+    #     （strong_penalty = 不淘汰，只重罚排到很后面；hard_filter = 直接不用）
+    #   想整体放软 → 把 materials 里各项都改成 soft_penalty
+    # 【现象】该有字幕的新闻/报道段落，字卡反被挡住 → news 那行保持 allow
+    # 五个素材需求由策略层按段落自动判定，不用手工分段。
+    screen_text_filter:
+      # 文字占比到多少算「扣满」（0.09 = 库里带字镜头的中位数，一般别动）
+      reference_text_score: 0.09
+      # 重罚档最多扣多少分（0.12 ≈ 内容相似度的一小截，一般别动）
+      max_penalty: 0.12
+      # 硬过滤的红线：文字占比超过它，就算库标成「空镜」也挡掉
+      filter_threshold: 0.18
       modes:
-        hard_filter: {weight: 1.0, filter: true}   # 带字/字卡直接不用
-        strong_penalty: {weight: 1.0}              # 强降权，候选池不缩
-        soft_penalty: {weight: 0.4}                # 轻度降权
-        allow: {weight: 0.0}                       # 允许字幕，不扣分
-        prefer: {weight: 0.0, poster_boost: 0.06}  # 优先字卡（海报/标题段）
-        keep: {weight: 0.0}                        # 不干预，交给重排
+        # 直接不用这条候选：画面最干净，但候选池会缩水
+        hard_filter: {weight: 1.0, filter: true}
+        # 重罚：不淘汰，只是很难排到前面
+        strong_penalty: {weight: 1.0}
+        # 轻罚：普通叙事段落用这个
+        soft_penalty: {weight: 0.4}
+        # 完全不扣分（新闻/报道本来就要字）
+        allow: {weight: 0.0}
+        # 反过来优先字卡（海报/标题段）
+        prefer: {weight: 0.0, poster_boost: 0.06}
+        # 不干预，交给模型自己判断
+        keep: {weight: 0.0}
       materials:
         cinematic_broll: hard_filter   # 干净的电影感空镜
         news: allow                    # 新闻/报道：画面可以带字幕
         poster: prefer                 # 海报/标题/封面：优先字卡
-        normal: soft_penalty           # 普通场景：轻度降权
-        unspecified: keep              # 未明确要求：保持候选，由重排决定
+        normal: soft_penalty           # 普通叙事场景：轻罚不淘汰
+        unspecified: keep              # 没想清楚：交给重排
+    # 【现象】选中的画面底部顶着中文字幕（同一部片里有的镜头有、有的没有）
+    #   不用配：预检会逐帧量出字幕带高度，只在上面「不要画面文字」的段落里
+    #   把底部裁掉再放大铺满；新闻/海报/没想清楚的段落不裁（那些字是内容）
 
-    # ---- 画面预检抽帧预算（文字覆盖检测与广告识别是两件事，广告词照查）----
+    # 【现象】画面字面看懂了，但和这段讲的事不搭
+    #   clip_text 决定「切片这一侧」的向量拿哪段文本去比对：
+    #     description_tags = 画面描述 + 光线/景别/运镜/情绪等标签（默认，气氛更容易对上）
+    #     description      = 只用画面描述（具体动作、物件更锐利；也用来对照旧口径）
+    retrieval:
+      clip_text: description_tags
+      # 【现象】具体词命不中 → 调大（30 → 50）；0 = 关掉词汇检索，只走向量
+      fts_recall: 30
+      # 词汇名次与向量分的混合比例（数学常数，一般别动）
+      rrf_k: 60
+      fts_weight: 0.08
+
+    # 【现象】模型看不懂「这一镜在干嘛」→ 把动作/叙事给的字数调大
+    # 【现象】提示词太长、模型开始乱选 → 四个数一起调小
+    prompt:
+      description_limits: {场景: 30, 人物: 20, 动作: 40, 叙事: 30}
+      # 不是四段式描述时的兜底字数
+      description_fallback_limit: 60
+      # 每个候选额外告诉模型哪些库内事实：
+      #   type=内容类型/建议用途 | shot=镜头/节奏 | framing=景别 | movement=运镜
+      #   light=光线色调 | text=文字占比 | audio=源声 | tags=内容/动态/情绪标签
+      # 【现象】候选行太长把描述挤掉 → 删掉几项
+      fields: [type, shot, framing, movement, light, text, audio]
+      # 【现象】模型老想用库里没有的画面 → 把 films 调大（多看几部片名）
+      library_digest: {films: 8, tags: 6}
+
+    # 【现象】画面预检很慢 → 调小 default_frames（40 → 20）
+    # 【现象】漏掉广告/文字卡 → 调大 default_frames，或把 clean_text_score 调小
+    # 注意：这里只省「查文字卡」的成本，广告关键词始终照查
     ad_check:
-      # 库内已判定「干净空镜」（content=b_roll 且文字占比低于下面阈值）时少抽几帧
       clean_broll_frames: 8
-      # 其余切片保持原预算
       default_frames: 40
       clean_text_score: 0.04
 # 图片切换时机（二选一，min_pause / noise_threshold / min_interval 两种模式都生效）

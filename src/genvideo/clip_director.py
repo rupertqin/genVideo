@@ -3,7 +3,7 @@
 
 分工（都不改变「候选怎么来」，只改变「候选怎么排」）：
     - 策略层（1 次调用）：读全文稿、格子清单与**库容摘要**，产出每段「要什么画面 /
-      不要什么画面 / 要什么素材」（素材需求驱动文字覆盖策略），拼进检索文本。
+      不要什么画面 / 要什么素材」（素材需求驱动画面文字过滤），拼进检索文本。
     - 重排层（每 BATCH 格一次调用）：每格列出向量 Top-K 作为**参考**，候选行附带库内
       事实（内容类型 / 镜头 / 景别 / 运镜 / 光线 / 文字占比 / 源声），模型可回库内任意
       编号（含同批其它格子里出现过的）；只校验编号真实存在，编造的丢弃。
@@ -17,6 +17,7 @@ import json
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from genvideo.audio.llm import LLMConfig, chat
+from genvideo.prompts_loader import load_prompt
 from genvideo.utils.clip_policy import MATERIAL_LABELS, MATERIALS
 from genvideo.utils.clip_utils import (
     CONTENT_LABELS,
@@ -49,32 +50,11 @@ DEFAULT_PROMPT: Dict[str, Any] = {
     "library_digest": {"films": 8, "tags": 6},
 }
 
-_STRATEGY_SYSTEM = """你是长篇解说视频的视觉导演。任务：读口播文稿、镜头格子清单与素材库概况，为每个格子段落定「画面意图」与「素材需求」。
+# 角色与规则见 prompts/visual_strategy.md（改文件即可，不用动代码）
+_STRATEGY_SYSTEM = load_prompt("visual_strategy.md")
 
-规则：
-1. 用格子编号区间表示段落（编号从 1 开始），区间要连续覆盖全部格子，不要重叠、不要漏。
-2. intent 写这一段要什么画面（主体、环境、质感）；avoid 写不要什么画面（例如：人物特写、文字图表、屏幕录制、水印、卡通插画、室内办公）。
-3. material 写这一段要什么素材，只能是这几个值之一：
-   - cinematic_broll：干净的电影感空镜（不要文字、字幕、标题卡）
-   - news：新闻/报道（画面可以带字幕、图表、口播）
-   - poster：海报/标题/封面（要字卡或大字画面）
-   - normal：普通叙事场景（干净更好，带点字也行）
-   - unspecified：没想清楚，交给剪辑自己判断
-4. 素材库概况里没有的画面类型不要写进 intent——检索只能从库里已有的切片里挑。
-5. 整片视觉调性要统一，段落之间要有递进；抽象论述用抽象画面，具体事例用具体场景。
-6. 只输出一个 JSON 对象：{"design": "整片视觉调性说明", "sections": [{"from": 1, "to": 6, "intent": "…", "avoid": ["…"], "material": "cinematic_broll"}]}
-不要在 JSON 前后写任何解释。"""
-
-_RERANK_SYSTEM = """你是资深剪辑师。给定若干格子的字幕文本与该格的候选切片（编号 | 画面描述 | 时长 | 影片 | 库内事实），为每格选一条最合适的。
-
-规则：
-1. 候选按相关度排好序，**只是参考**：候选都不合适时，可以改用同一批其它格子里出现过的编号，或你确知库里存在的编号；"clip" 必须原样抄编号，编造的编号会被丢弃。
-2. 相邻格子不要用同一部影片，也不要连续选相似的画面。
-3. 时长要够这一段（格子时长写在方括号里），画面要能对上文本的实际内容，别只看词面。
-4. 库内事实比描述更可信：类型=画面含文字/文字标题卡 或 文字占比偏高时，除非这段本来就要字，否则别选；源声=带人声 的画面配上旁白会像两个人在说。
-5. 整片镜头语言保持统一；宁可选略普通但干净的画面，也不要选带文字、水印、口播人物的画面。
-6. 只输出一个 JSON 对象：{"picks": [{"grid": 1, "clip": "编号", "why": "一句话"}]}
-不要在 JSON 前后写任何解释。"""
+# 角色与规则见 prompts/clip_rerank.md
+_RERANK_SYSTEM = load_prompt("clip_rerank.md")
 
 
 def direct_texts(
@@ -89,7 +69,7 @@ def direct_texts(
     策略层：给每格文本拼上「画面意图 / 避免」，返回 (新文本, 段落, 整片设计说明)。
 
     给了 ``library`` 时还要在提示词里附一份库容摘要（有哪些影片、哪些画面语汇、
-    文字覆盖类占多少），否则模型会索要库里根本不存在的画面。
+    画面带字类占多少），否则模型会索要库里根本不存在的画面。
 
     模型给的区间越界或解析失败时，不改动任何文本（选片退回纯向量结果）。
     """

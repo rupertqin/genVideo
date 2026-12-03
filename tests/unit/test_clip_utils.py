@@ -297,8 +297,8 @@ class _HashingEncoder:
         return np.array(vectors, dtype=np.float32)
 
 
-class TestCacheVersioning:
-    """v1（描述向量）与 v2（完整检索文本向量）各存一份，互不覆盖"""
+class TestClipTextModes:
+    """两种切片文本口径（描述+标签 / 仅描述）各存一份缓存，互不覆盖"""
 
     @staticmethod
     def _clip():
@@ -307,34 +307,45 @@ class TestCacheVersioning:
             "场景：森林\n人物：无", content="b_roll", unit_id=7, shot_type="static",
         )
 
-    def test_v1_and_v2_use_separate_files(self, tmp_path):
-        v1_path = clip_utils.embedding_cache_path(str(tmp_path), "v1")
-        v2_path = clip_utils.embedding_cache_path(str(tmp_path), "v2")
-        assert v1_path != v2_path
-        assert v1_path.endswith("embeddings.npz")
-        assert v2_path.endswith("embeddings_v2.npz")
+    def test_modes_use_separate_files(self, tmp_path):
+        description_path = clip_utils.embedding_cache_path(
+            str(tmp_path), clip_utils.CLIP_TEXT_DESCRIPTION
+        )
+        full_path = clip_utils.embedding_cache_path(str(tmp_path), clip_utils.CLIP_TEXT_FULL)
+        assert description_path != full_path
+        assert description_path.endswith("embeddings.npz")
+        assert full_path.endswith("embeddings_v2.npz")   # 历史文件名，仅为免重建
 
-        rank_clips(["森林"], [self._clip()], "m", cache_path=v1_path,
-                   encoder=_HashingEncoder(), retrieval_version="v1")
-        rank_clips(["森林"], [self._clip()], "m", cache_path=v2_path,
-                   encoder=_HashingEncoder(), retrieval_version="v2")
+        rank_clips(["森林"], [self._clip()], "m", cache_path=description_path,
+                   encoder=_HashingEncoder(), clip_text=clip_utils.CLIP_TEXT_DESCRIPTION)
+        rank_clips(["森林"], [self._clip()], "m", cache_path=full_path,
+                   encoder=_HashingEncoder(), clip_text=clip_utils.CLIP_TEXT_FULL)
 
-        keys_v1 = [str(key) for key in np.load(v1_path)["keys"]]
-        keys_v2 = [str(key) for key in np.load(v2_path)["keys"]]
-        assert all(key.startswith("m|") for key in keys_v1)      # 旧口径前缀不变
-        assert all(key.startswith("v2|m|") for key in keys_v2)
+        keys_description = [str(key) for key in np.load(description_path)["keys"]]
+        keys_full = [str(key) for key in np.load(full_path)["keys"]]
+        assert all(key.startswith("m|") for key in keys_description)
+        assert all(key.startswith("v2|m|") for key in keys_full)
 
-    def test_v2_cache_reused_on_second_run(self, tmp_path):
-        cache = clip_utils.embedding_cache_path(str(tmp_path), "v2")
+    def test_full_cache_reused_on_second_run(self, tmp_path):
+        cache = clip_utils.embedding_cache_path(str(tmp_path), clip_utils.CLIP_TEXT_FULL)
         first = _HashingEncoder()
         rank_clips(["森林"], [self._clip()], "m", cache_path=cache,
-                   encoder=first, retrieval_version="v2")
+                   encoder=first, clip_text=clip_utils.CLIP_TEXT_FULL)
         assert len(first.calls[0]) == 1           # 首轮编码了切片检索文本
 
         second = _HashingEncoder()
         rank_clips(["森林"], [self._clip()], "m", cache_path=cache,
-                   encoder=second, retrieval_version="v2")
+                   encoder=second, clip_text=clip_utils.CLIP_TEXT_FULL)
         assert second.calls == [["森林"]]         # 切片走缓存，只编码格子文本
+
+    def test_unknown_mode_falls_back_to_full(self):
+        assert clip_utils.normalize_clip_text("v2") == clip_utils.CLIP_TEXT_FULL
+        assert clip_utils.normalize_clip_text("") == clip_utils.CLIP_TEXT_FULL
+        assert clip_utils.normalize_clip_text(None) == clip_utils.CLIP_TEXT_FULL
+        assert (
+            clip_utils.normalize_clip_text("description")
+            == clip_utils.CLIP_TEXT_DESCRIPTION
+        )
 
 
 class _FakeFtsIndex:
@@ -610,7 +621,10 @@ class TestMatchClips:
             "一个人在房间里读书": np.array([0.0, 1.0], dtype=np.float32),
             "讲到雾中的马": np.array([1.0, 0.0], dtype=np.float32),
         })
-        match_clips(["讲到雾中的马"], self._clips(), "old-model", cache_path=cache_file, encoder=old)
+        match_clips(
+            ["讲到雾中的马"], self._clips(), "old-model", cache_path=cache_file,
+            encoder=old, clip_text=clip_utils.CLIP_TEXT_DESCRIPTION,
+        )
 
         new = _FakeEncoder({
             "马在雾中拉车": np.array([1.0, 0.0, 0.0], dtype=np.float32),
@@ -618,7 +632,8 @@ class TestMatchClips:
             "讲到雾中的马": np.array([1.0, 0.0, 0.0], dtype=np.float32),
         })
         results = match_clips(
-            ["讲到雾中的马"], self._clips(), "new-model", cache_path=cache_file, encoder=new
+            ["讲到雾中的马"], self._clips(), "new-model", cache_path=cache_file,
+            encoder=new, clip_text=clip_utils.CLIP_TEXT_DESCRIPTION,
         )
 
         assert results[0][0].clip_id == "1-0"

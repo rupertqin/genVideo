@@ -55,4 +55,4 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-genvideo = ["config.yaml"]
+genvideo = ["config.yaml", "prompts/*.md"]

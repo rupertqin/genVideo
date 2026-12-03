@@ -44,7 +44,11 @@ def _load_context():
     database = cfg["media"]["database"]
     clips = cu.load_clips(database["db"])
     paragraphs = _paragraphs(os.path.join(ROOT, "assets", "audio", "audio.txt"))
-    cache_path = os.path.join(ROOT, database["cache_dir"], cu.EMBEDDING_CACHE_NAME)
+    # 评测基线固定在「仅描述」口径：现有 205 条标注的候选池就是按它建的，
+    # 换成「描述+标签」会让标注与候选池错位、分数不可比。
+    cache_path = cu.embedding_cache_path(
+        os.path.join(ROOT, database["cache_dir"]), cu.CLIP_TEXT_DESCRIPTION
+    )
     return database, clips, paragraphs, cache_path
 
 
@@ -85,7 +89,10 @@ def build() -> None:
                     f"{EVAL_FILE} 已有标注，build 会覆盖掉。要重建请先备份或删除该文件。"
                 )
     database, clips, paragraphs, cache_path = _load_context()
-    ranked = cu.rank_clips(paragraphs, clips, database["model"], cache_path=cache_path)
+    ranked = cu.rank_clips(
+        paragraphs, clips, database["model"], cache_path=cache_path,
+        clip_text=cu.CLIP_TEXT_DESCRIPTION,
+    )
 
     entries = []
     for index, text in enumerate(paragraphs):
@@ -140,6 +147,7 @@ def _ranked_for_eval(data):
     ranked = cu.rank_clips(
         [entry["text"] for entry in data["paragraphs"]], clips, database["model"],
         cache_path=cache_path,
+        clip_text=cu.CLIP_TEXT_DESCRIPTION,
     )
     return database, by_id(clips), ranked
 

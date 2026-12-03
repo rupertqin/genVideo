@@ -45,6 +45,7 @@ from genvideo.utils.clip_policy import (
     resolve as resolve_policy,
 )
 from genvideo.utils.clip_utils import (
+    CLIP_TEXT_LABELS,
     ClipInfo,
     clip_cache_path,
     cut_clip,
@@ -52,6 +53,7 @@ from genvideo.utils.clip_utils import (
     embedding_cache_path,
     load_audio_units,
     load_clips,
+    normalize_clip_text,
     rank_clips,
     segment_texts,
 )
@@ -119,6 +121,31 @@ LEGACY_AUDIO_DIRS = (".", "media")
 MIN_SHOT_SECONDS = 1.5
 # 每镜从源片多截的余量（秒），避免帧取整后比排期短一帧
 CUT_EPS = 0.05
+
+
+def _subtitle_trim(clip, policy, scanner):
+    """
+    这一镜要不要裁掉底部字幕带，以及裁多少。
+
+    只在「这一段不要画面文字」时裁（硬过滤 / 强降权 / 轻降权）。允许字幕的新闻、
+    优先字卡的海报、以及没想清楚的段落都不动——那些段落的字本来就是内容。
+
+    库里的 lower_text_score 只说「底部有字」，说不出字占多高；这里用预检那批帧的
+    OCR 行位置量出来（同一批帧，不额外抽帧）。
+
+    参数:
+        clip (ClipInfo): 选中的切片
+        policy (dict): 该格的画面文字策略（clip_policy.resolve 的结果）
+        scanner (AdScanner): 画面预检器（结果已在缓存里）
+
+    返回:
+        float: 底部要裁掉的比例；0 表示不裁
+    """
+    if policy is None:
+        return 0.0
+    if policy.get("mode") not in ("hard_filter", "strong_penalty", "soft_penalty"):
+        return 0.0
+    return float(scanner.check(clip).subtitle_band or 0.0)
 
 
 def _pick_candidate(options, scanner, index, total, used_ids=()):
@@ -345,7 +372,7 @@ def _prefer_unused_films(options, used_videos):
 
 def _apply_grid_policies(candidates, policies):
     """
-    逐格套用文字覆盖策略（硬过滤 / 连续扣分 / 字卡提权）。
+    逐格套用画面文字过滤（硬过滤 / 连续扣分 / 字卡提权）。
 
     某格候选全被过滤时 adjust_options 会原样返回并给出回退标记——宁可这一格
     出一点带字画面，也不能因为策略太严让整片失败。
@@ -423,7 +450,7 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         priority_videos (Sequence[int]): 开头几格优先用的影片 id，按格序对应
         llm_config (LLMConfig): 给定则让模型参与选片（策略层拼意图 + 重排候选）
         script_text (str): 原文稿；策略层要读全文
-        clip_options (dict): media.database 配置（retrieval / prompt / text_policy / ad_check）
+        clip_options (dict): media.database 配置（retrieval / prompt / screen_text_filter / ad_check）
 
     返回:
         (media_items, shot_points, shot_transitions)
@@ -439,7 +466,7 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
     options_config = clip_options or {}
     retrieval = options_config.get("retrieval") or {}
     prompt_config = options_config.get("prompt") or {}
-    policy_config = options_config.get("text_policy") or {}
+    policy_config = options_config.get("screen_text_filter") or {}
     budget_config = options_config.get("ad_check") or {}
 
     clips = load_clips(clip_db)
@@ -447,7 +474,7 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
     total = len(change_points) - 1
 
     # 策略层：模型读全文稿 + 库容摘要，把「这段要什么画面 / 不要什么画面」拼进检索文本，
-    # 同时给出这一段的「素材需求」，交给文字覆盖策略决定带字画面的命运
+    # 同时给出这一段的「素材需求」，交给画面文字过滤决定带字画面的命运
     sections = []
     if llm_config is not None:
         texts, sections, design = direct_texts(
@@ -474,34 +501,34 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         for index, (start, end) in enumerate(zip(change_points, change_points[1:]))
     ]
 
-    # 召回：v2 检索文本向量 + FTS 词汇名次融合（两套索引互不耦合）
-    version = str(retrieval.get("vector_version") or "v2")
+    # 召回：切片文本向量 + FTS 词汇名次融合（两套索引互不耦合）
+    clip_text = normalize_clip_text(retrieval.get("clip_text"))
     fts_recall = int(retrieval.get("fts_recall") or 0)
     fts_index = clip_fts.open_index(clip_db) if fts_recall > 0 else None
     print(
-        f"  检索口径: {version} 向量"
+        f"  检索口径: 切片向量用「{CLIP_TEXT_LABELS.get(clip_text, clip_text)}」"
         + (f" + FTS 词汇召回（每格 {fts_recall} 条）" if fts_index else "（无 FTS 索引，纯向量）")
     )
-    cache_path = embedding_cache_path(clip_cache_dir, version)
+    cache_path = embedding_cache_path(clip_cache_dir, clip_text)
     candidates = rank_clips(
         texts,
         clips,
         clip_model,
         cache_path=cache_path,
-        retrieval_version=version,
+        clip_text=clip_text,
         fts_index=fts_index,
         fts_recall=fts_recall,
         rrf_k=int(retrieval.get("rrf_k") or 60),
         fts_weight=float(retrieval.get("fts_weight") or 0.0),
     )
 
-    # 文字覆盖策略：先按意图过滤 / 扣分 / 提权，再按横竖版重排（否则重排会被重新排序冲掉）
+    # 画面文字过滤：先按意图过滤 / 扣分 / 提权，再按横竖版重排（否则重排会被重新排序冲掉）
     materials = materials_for_grids(sections, len(candidates))
     policies = [resolve_policy(material, policy_config) for material in materials]
     candidates, policy_dropped, policy_fallbacks = _apply_grid_policies(candidates, policies)
     if policy_dropped or policy_fallbacks:
         print(
-            f"  文字覆盖策略: 过滤 {policy_dropped} 个候选"
+            f"  画面文字过滤: 过滤 {policy_dropped} 个候选"
             + (f"，{policy_fallbacks} 格候选全被过滤已回退" if policy_fallbacks else "")
         )
 
@@ -560,7 +587,7 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         policy = policies[index] if index < len(policies) else None
         if pick and policy is not None:
             picked = clip_library.get(pick)
-            # 模型不知道这一格的素材需求会硬过滤文字覆盖，点名了违规切片就丢掉
+            # 模型不知道这一格的素材需求会硬过滤画面文字，点名了违规切片就丢掉
             if is_blocked(picked, policy):
                 print(
                     f"  格 {index + 1}/{total}: 模型选的 clip {pick} 与素材需求"
@@ -615,6 +642,10 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
                     reason="疑似广告" if verdict.is_ad else "文字卡",
                 )
             )
+        # 底部字幕带：这一格不要画面文字时才裁（预检已量过，这里只查缓存）
+        policy = policies[index] if index < len(policies) else None
+        for shot in shots:
+            shot["trim"] = _subtitle_trim(shot["clip"], policy, scanner)
         cells.append({"index": index, "shots": shots, "text": texts[index]})
 
     print(
@@ -641,20 +672,39 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         shot["need"] = round(shot["duration"] + CUT_EPS, 3)
 
     destinations: List[Optional[str]] = [None] * len(shots_flat)
-    for clip_id in dict.fromkeys(shot["clip"].clip_id for shot in shots_flat):
-        indexes = [i for i, shot in enumerate(shots_flat) if shot["clip"].clip_id == clip_id]
+    # 母版按「切片 + 裁切比例」分组：同一片段在有字幕/无字幕两类段落里被选中时，
+    # 裁过的和不裁的不能共用一个母版
+    groups: dict = {}
+    for index, shot in enumerate(shots_flat):
+        groups.setdefault((shot["clip"].clip_id, shot["trim"]), []).append(index)
+    for (clip_id, trim), indexes in groups.items():
         clip = shots_flat[indexes[0]]["clip"]
         master_need = max(shots_flat[i]["need"] for i in indexes)
-        master = clip_cache_path(clip_cache_dir, clip, master_need, stage_size, fps, fit)
-        cut_clip(clip, master, master_need, stage_size, fps, encoder=encoder, fit=fit)
+        master = clip_cache_path(
+            clip_cache_dir, clip, master_need, stage_size, fps, fit, trim_bottom=trim
+        )
+        cut_clip(
+            clip, master, master_need, stage_size, fps,
+            encoder=encoder, fit=fit, trim_bottom=trim,
+        )
         for i in indexes:
             need = shots_flat[i]["need"]
             if abs(need - master_need) < 1e-6:
                 destinations[i] = master
             else:
-                dst = clip_cache_path(clip_cache_dir, clip, need, stage_size, fps, fit)
+                dst = clip_cache_path(
+                    clip_cache_dir, clip, need, stage_size, fps, fit, trim_bottom=trim
+                )
                 cut_clip_from_master(master, dst, need, fps)
                 destinations[i] = dst
+
+    trimmed = [shot for shot in shots_flat if shot["trim"] > 0]
+    if trimmed:
+        average = sum(shot["trim"] for shot in trimmed) / len(trimmed)
+        print(
+            f"字幕裁切: {len(trimmed)}/{len(shots_flat)} 镜底部裁掉字幕带"
+            f"（平均 {average * 100:.1f}% 高度，裁完放大铺满）"
+        )
 
     # 镜头时间轴：格内硬切（0），格尾用配置的转场时长；最后一镜让出这段重叠
     shot_points = [change_points[0]]
@@ -835,7 +885,7 @@ def create_slideshow(media_items, audio_path, output_path,
         preview_dir (str): 给定则只出选片预览（HTML + 快剪视频）并直接返回，不渲染成片
         clip_fit (str): 切片背景的画面填充方式 cover/contain/fill
         clip_priority_videos (Sequence[int]): 开头几格优先用的影片 id（media.database.priority_videos）
-        clip_options (dict): media.database 配置（检索口径 / 提示词载荷 / 文字覆盖策略 / 抽帧预算）
+        clip_options (dict): media.database 配置（检索口径 / 提示词载荷 / 画面文字过滤 / 抽帧预算）
         audio_mode (str): 编排模式 embedding（向量 + 启发式）| llm（模型读文稿编排），取自 config.yaml 顶层 mode
         script_file (str): 工程文件路径（两种模式都写这里；None = output/script.yaml）
         audio_spec_path (str): 现成的工程文件，给了就直接用它、不再编排

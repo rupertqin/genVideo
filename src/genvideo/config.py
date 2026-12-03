@@ -8,7 +8,7 @@ import re
 
 from genvideo.clip_director import DEFAULT_PROMPT
 from genvideo.utils.ad_guard import DEFAULT_AD_CHECK
-from genvideo.utils.clip_policy import DEFAULT_TEXT_POLICY
+from genvideo.utils.clip_policy import DEFAULT_SCREEN_TEXT_FILTER
 from genvideo.utils.clip_utils import DEFAULT_RETRIEVAL
 
 
@@ -180,8 +180,8 @@ DEFAULT_CONFIG = {
             "retrieval": copy.deepcopy(DEFAULT_RETRIEVAL),
             # 提示词载荷：描述四段额度、候选行附带哪些库内事实、库容摘要
             "prompt": copy.deepcopy(DEFAULT_PROMPT),
-            # 意图驱动的文字覆盖策略：素材需求 → 过滤 / 降权 / 提权
-            "text_policy": copy.deepcopy(DEFAULT_TEXT_POLICY),
+            # 画面文字过滤：素材需求 → 过滤 / 降权 / 提权（不负责广告识别）
+            "screen_text_filter": copy.deepcopy(DEFAULT_SCREEN_TEXT_FILTER),
             # 画面预检抽帧预算：干净空镜少抽，广告关键词检测照跑
             "ad_check": copy.deepcopy(DEFAULT_AD_CHECK),
         },

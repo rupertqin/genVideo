@@ -34,16 +34,25 @@ REQUIRED_TABLES = ("assets", "units")
 
 EMBEDDING_CACHE_NAME = "embeddings.npz"
 
-# v2 检索文本（描述 + 库内事实 + 标签）另存一份向量缓存，与 v1 描述向量互不覆盖
-EMBEDDING_CACHE_V2_NAME = "embeddings_v2.npz"
+# 切片向量的两种文本口径（也是 cache 文件名的一部分，见 embedding_cache_path）
+#   description_tags = 描述四段 + 镜头/内容事实 + 各维度标签（默认）
+#   description      = 只用描述原文（具体动作/物件更锐利，也用于对照旧口径）
+CLIP_TEXT_FULL = "description_tags"
+CLIP_TEXT_DESCRIPTION = "description"
+CLIP_TEXT_MODES = (CLIP_TEXT_FULL, CLIP_TEXT_DESCRIPTION)
+CLIP_TEXT_LABELS = {
+    CLIP_TEXT_FULL: "描述+事实+标签",
+    CLIP_TEXT_DESCRIPTION: "仅描述",
+}
 
-# 检索文本版本：v1 = 只用描述；v2 = 描述四段 + 镜头/内容事实 + 各维度标签
-RETRIEVAL_TEXT_VERSION = "v2"
+# 完整口径的缓存文件名保留历史命名（embeddings_v2.npz）：改名会让已有 4000+ 条向量
+# 全部失效、重新编码一遍，而它只是本地缓存布局，不影响配置语义。
+EMBEDDING_CACHE_V2_NAME = "embeddings_v2.npz"
 
 # 检索默认参数：与 config.yaml 的 media.database.retrieval 同源
 DEFAULT_RETRIEVAL: Dict[str, Any] = {
-    # v2 = 完整检索文本；改回 v1 只影响本侧向量口径（旧缓存仍可用）
-    "vector_version": RETRIEVAL_TEXT_VERSION,
+    # 切片向量用哪段文本编码（见上面的 CLIP_TEXT_MODES）
+    "clip_text": CLIP_TEXT_FULL,
     # 每格从 FTS 词汇索引取多少条候选（0 = 关闭词汇召回）
     "fts_recall": 30,
     # RRF 衰减常数：越大名次之间差距越小
@@ -240,7 +249,7 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
     只读查询 semantic-video 的切片库。
 
     除了描述与标签，还读库内已标好的语义事实（镜头类型 / 节奏 / 源声 / 文字占比 /
-    建议用途），供检索文本、提示词与「意图驱动的文字覆盖策略」使用。老库缺这些列
+    建议用途），供检索文本、提示词与「画面文字过滤」使用。老库缺这些列
     时按 NULL 降级，不影响主流程。
 
     参数:
@@ -353,7 +362,7 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
         print(
             f"  库内事实: 带文字/字幕 {text_heavy} 条、标题卡 "
             f"{sum(1 for clip in clips if clip.content == 'title_card')} 条"
-            f"（供意图驱动的文字覆盖策略使用）"
+            f"（供画面文字过滤使用）"
         )
     if not clips:
         raise RuntimeError(
@@ -778,47 +787,66 @@ def segment_texts(change_points: Sequence[float], cues: Sequence[SubtitleCue]) -
 
 
 def _description_key(model_name: str, clip: ClipInfo) -> str:
-    """v1 向量缓存 key：模型 + 切片 + 描述指纹（旧缓存原样命中）"""
+    """「仅描述」口径的缓存 key：模型 + 切片 + 描述指纹（旧缓存原样命中）"""
     digest = hashlib.sha1(clip.description.encode("utf-8")).hexdigest()[:16]
     return f"{model_name}|{clip.clip_id}|{digest}"
 
 
 def _retrieval_key(model_name: str, clip: ClipInfo) -> str:
-    """v2 向量缓存 key：版本 + 模型 + 切片 + 检索文本指纹（描述或标签变了就重编）"""
+    """「描述+事实+标签」口径的缓存 key：前缀 + 模型 + 切片 + 检索文本指纹"""
     digest = hashlib.sha1(retrieval_text(clip).encode("utf-8")).hexdigest()[:16]
-    return f"{RETRIEVAL_TEXT_VERSION}|{model_name}|{clip.clip_id}|{digest}"
+    # 前缀是缓存布局标识（沿用历史的 v2），描述或标签变了指纹就会变，向量随之重编
+    return f"v2|{model_name}|{clip.clip_id}|{digest}"
 
 
-def _clip_key(model_name: str, clip: ClipInfo, version: str) -> str:
-    """按检索口径取缓存 key"""
-    if version == RETRIEVAL_TEXT_VERSION:
-        return _retrieval_key(model_name, clip)
-    return _description_key(model_name, clip)
+def normalize_clip_text(value: Optional[str]) -> str:
+    """配置里的口径值规范成两种之一；认不出来时退回默认（并提示）"""
+    text = (value or "").strip()
+    if text in CLIP_TEXT_MODES:
+        return text
+    if text:
+        print(
+            f"警告: 未知的切片向量口径 `{text}`（可用: {' / '.join(CLIP_TEXT_MODES)}），"
+            f"已按「{CLIP_TEXT_LABELS[CLIP_TEXT_FULL]}」处理"
+        )
+    return CLIP_TEXT_FULL
 
 
-def _cache_prefix(model_name: str, version: str) -> str:
+def _clip_key(model_name: str, clip: ClipInfo, clip_text: str) -> str:
+    """按口径取缓存 key"""
+    if clip_text == CLIP_TEXT_DESCRIPTION:
+        return _description_key(model_name, clip)
+    return _retrieval_key(model_name, clip)
+
+
+def _cache_prefix(model_name: str, clip_text: str) -> str:
     """缓存写入时的前缀：只覆盖当前口径的条目，另一口径原样保留"""
-    if version == RETRIEVAL_TEXT_VERSION:
-        return f"{RETRIEVAL_TEXT_VERSION}|{model_name}|"
-    return f"{model_name}|"
+    if clip_text == CLIP_TEXT_DESCRIPTION:
+        return f"{model_name}|"
+    return f"v2|{model_name}|"
 
 
-def _clip_text(clip: ClipInfo, version: str) -> str:
-    """编码用的切片文本：v1 只用描述，v2 用「描述 + 库内事实 + 标签」"""
-    if version == RETRIEVAL_TEXT_VERSION:
-        return retrieval_text(clip)
-    return clip.description
+def _clip_text(clip: ClipInfo, clip_text: str) -> str:
+    """编码用的切片文本：仅描述 / 描述 + 库内事实 + 标签"""
+    if clip_text == CLIP_TEXT_DESCRIPTION:
+        return clip.description
+    return retrieval_text(clip)
 
 
-def embedding_cache_path(cache_dir: str, version: str = "v1") -> str:
+def embedding_cache_path(cache_dir: str, clip_text: str = CLIP_TEXT_FULL) -> str:
     """
-    向量缓存文件：v1（描述向量）与 v2（完整检索文本向量）各存一份，互不覆盖。
+    向量缓存文件：两种口径各存一份，互不覆盖。
 
-    v1 保留是为了能在 config 里把 retrieval.vector_version 改回 v1 对照旧口径，
-    也是「FTS 与向量检索各自独立索引」的落点——FTS 直接用库里的 units_fts，
+    保留「仅描述」那份是为了能在 config 里把 clip_text 改回 description，
+    对照旧口径、判断「描述+标签」的提升是不是标签带来的。
+    它也是「FTS 与向量检索各自独立索引」的落点——FTS 直接用库里的 units_fts，
     不参与任何本地缓存。
     """
-    name = EMBEDDING_CACHE_V2_NAME if version == RETRIEVAL_TEXT_VERSION else EMBEDDING_CACHE_NAME
+    name = (
+        EMBEDDING_CACHE_NAME
+        if clip_text == CLIP_TEXT_DESCRIPTION
+        else EMBEDDING_CACHE_V2_NAME
+    )
     return os.path.join(cache_dir, name)
 
 
@@ -905,21 +933,24 @@ def _similarity_scores(
     model_name: str,
     cache_path: Optional[str],
     encoder,
-    version: str = "v1",
+    clip_text: str = CLIP_TEXT_FULL,
 ) -> np.ndarray:
-    """格子文本 × 切片文本的余弦相似度矩阵（切片向量走 npz 缓存，v1/v2 各自一份）"""
+    """格子文本 × 切片文本的余弦相似度矩阵（切片向量走 npz 缓存，两种口径各一份）"""
     encoder = encoder or _load_encoder(model_name)
     cache = _load_cache(cache_path)
-    key_of = lambda clip: _clip_key(model_name, clip, version)  # noqa: E731
+    key_of = lambda clip: _clip_key(model_name, clip, clip_text)  # noqa: E731
 
     missing = [(index, clip) for index, clip in enumerate(clips) if key_of(clip) not in cache]
     if missing:
-        vectors = _encode(encoder, [_clip_text(clip, version) for _, clip in missing])
+        vectors = _encode(encoder, [_clip_text(clip, clip_text) for _, clip in missing])
         for (_, clip), vector in zip(missing, vectors):
             cache[key_of(clip)] = vector
-        _save_cache(cache_path, cache, _cache_prefix(model_name, version))
-        if version == RETRIEVAL_TEXT_VERSION:
-            print(f"  检索向量: 新编码 {len(missing)} 条（{version} 口径，之后走缓存）")
+        _save_cache(cache_path, cache, _cache_prefix(model_name, clip_text))
+        if clip_text != CLIP_TEXT_DESCRIPTION:
+            print(
+                f"  检索向量: 新编码 {len(missing)} 条"
+                f"（{CLIP_TEXT_LABELS.get(clip_text, clip_text)}，之后走缓存）"
+            )
 
     clip_vectors = np.vstack([cache[key_of(clip)] for clip in clips])
     segment_vectors = _encode(encoder, texts)
@@ -974,7 +1005,7 @@ def rank_clips(
     cache_path: Optional[str] = None,
     needs: Optional[Sequence[float]] = None,
     encoder=None,
-    retrieval_version: str = "v1",
+    clip_text: str = CLIP_TEXT_FULL,
     fts_index=None,
     fts_recall: int = 0,
     rrf_k: int = 60,
@@ -994,7 +1025,8 @@ def rank_clips(
         cache_path (str): 切片向量缓存（npz）；None 表示不缓存
         needs (Sequence[float]): 每个格子需要的时长（秒）；None 表示不考虑时长
         encoder: 可注入的编码器（测试用），需支持 encode(texts, ...) 返回二维数组
-        retrieval_version (str): v1 只用描述，v2 用「描述 + 库内事实 + 标签」
+        clip_text (str): 切片向量用哪段文本——``description_tags``（描述+库内事实+标签）
+            或 ``description``（只用描述）
         fts_index: 词汇召回索引（需实现 ``search(text, limit) -> list[unit_id]``）；
             None 表示不做词汇召回
         fts_recall (int): 每格从 FTS 取多少条（0 = 关闭）
@@ -1012,7 +1044,7 @@ def rank_clips(
         raise ValueError(f"needs 数量({len(needs)})与格子数({len(texts)})不一致")
 
     scores = _similarity_scores(
-        texts, clips, model_name, cache_path, encoder, version=retrieval_version
+        texts, clips, model_name, cache_path, encoder, clip_text=clip_text
     )
     scores = _fuse_fts(scores, texts, clips, fts_index, fts_recall, rrf_k, fts_weight)
     if needs is not None:
@@ -1037,9 +1069,10 @@ def match_clips(
     model_name: str,
     cache_path: Optional[str] = None,
     encoder=None,
+    clip_text: str = CLIP_TEXT_FULL,
 ) -> List[Tuple[ClipInfo, float]]:
     """
-    每个格子文本与切片描述做向量相似度打分，取分数最高的切片。
+    每个格子文本与切片文本做向量相似度打分，取分数最高的切片。
 
     参数:
         texts (Sequence[str]): 每个格子的文本
@@ -1047,6 +1080,7 @@ def match_clips(
         model_name (str): 向量模型名称或本地路径
         cache_path (str): 切片向量缓存（npz）；None 表示不缓存
         encoder: 可注入的编码器（测试用），需支持 encode(texts, ...) 返回二维数组
+        clip_text (str): 切片向量用哪段文本（见 CLIP_TEXT_MODES）
 
     返回:
         list[tuple[ClipInfo, float]]: 与 texts 一一对应（切片, 相似度）
@@ -1055,7 +1089,9 @@ def match_clips(
     """
     return [
         options[0]
-        for options in rank_clips(texts, clips, model_name, cache_path, encoder=encoder)
+        for options in rank_clips(
+            texts, clips, model_name, cache_path, encoder=encoder, clip_text=clip_text
+        )
     ]
 
 
@@ -1076,12 +1112,14 @@ def clip_cache_path(
     stage_size: Tuple[int, int],
     fps: int,
     fit: str = "cover",
+    trim_bottom: float = 0.0,
 ) -> str:
-    """片段缓存路径（同一格、同尺寸、同帧率、同填充方式重复渲染直接复用）"""
+    """片段缓存路径（同一格、同尺寸、同帧率、同填充方式、同裁切比例重复渲染直接复用）"""
     width, height = stage_size
+    trim = f"_t{trim_bottom:.3f}" if trim_bottom > 0 else ""
     name = (
         f"{CLIP_CACHE_VERSION}_{clip.clip_id}_{clip.start:.2f}_{clip.end:.2f}"
-        f"_{duration:.2f}_{width}x{height}_{int(fps)}_{fit}.mp4"
+        f"_{duration:.2f}_{width}x{height}_{int(fps)}_{fit}{trim}.mp4"
     )
     return os.path.join(cache_dir, name)
 
@@ -1231,6 +1269,40 @@ def _source_crop(video_path: str) -> Optional[Tuple[int, int, int, int]]:
     )
 
 
+def _bottom_trim_crop(
+    video_path: str,
+    src_crop: Optional[Tuple[int, int, int, int]],
+    ratio: float,
+) -> Optional[Tuple[int, int, int, int]]:
+    """
+    在现有裁切框基础上再切掉底部 ``ratio`` 高度的画面（用于盖住烧进画面的硬字幕）。
+
+    保持左上角不动、只减高度：cover 随后的缩放会把这部分放大铺满，观感上就是「放大
+    一点点把字幕挤出画面」。宽高仍取偶数，避免 yuv420p 报错。
+
+    参数:
+        video_path (str): 源视频
+        src_crop (tuple): 黑边裁切框 (宽, 高, x, y)；None 表示用整幅画面
+        ratio (float): 底部要额外裁掉的比例（0~1）
+
+    返回:
+        tuple|None: 新的裁切框；探测不到尺寸或裁得过狠时原样返回
+    """
+    probe = _probe_video(video_path)
+    if not probe:
+        return src_crop
+    width, height, _ = probe
+    crop_w, crop_h, crop_x, crop_y = src_crop or (width, height, 0, 0)
+
+    cut = int(round(crop_h * min(max(ratio, 0.0), 0.5)))
+    cut += cut % 2
+    new_h = crop_h - cut
+    # 保留一半以上高度：再狠就会切到画面主体，不如不裁
+    if new_h <= 0 or new_h < crop_h * 0.5:
+        return src_crop
+    return (crop_w - crop_w % 2, new_h - new_h % 2, crop_x, crop_y)
+
+
 def _encode_args(encoder: str, fps: int) -> List[str]:
     """转码参数：只留主视频流、统一帧率、去音轨；编码器可用硬件加速"""
     args = [
@@ -1264,6 +1336,7 @@ def cut_clip(
     ffmpeg: Optional[str] = None,
     encoder: str = "auto",
     fit: str = "cover",
+    trim_bottom: float = 0.0,
 ) -> str:
     """
     从源视频按 [start, end) 截取片段，转码到目标尺寸并去掉音轨。
@@ -1279,6 +1352,8 @@ def cut_clip(
         ffmpeg (str): ffmpeg 可执行文件；None 时自动查找
         encoder (str): 编码器；``auto`` 表示探测硬件编码器（探测不到回退 libx264）
         fit (str): 画面填充方式 cover/contain/fill（与 fullscreen 的 fit 同义）
+        trim_bottom (float): 额外裁掉画面底部的比例（0~0.5），用于盖住烧进画面的
+            硬字幕；裁完由 cover 放大铺满。只在 cover 下生效
 
     返回:
         str: dst_path
@@ -1292,6 +1367,8 @@ def cut_clip(
 
     # cover 前先裁掉源片自带黑边，否则黑边会随缩放留在画面里
     src_crop = _source_crop(clip.video_path) if fit == "cover" else None
+    if fit == "cover" and trim_bottom > 0:
+        src_crop = _bottom_trim_crop(clip.video_path, src_crop, trim_bottom)
 
     # 源已是目标分辨率/帧率：直接复制码流，省掉一次全片解码 + 转码
     if (
