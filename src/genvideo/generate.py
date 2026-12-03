@@ -35,13 +35,21 @@ from genvideo.clip_director import apply_pick, direct_texts, rerank_candidates
 from genvideo.audio.llm import config_from_dict
 from genvideo.audio.compile import compile_project
 from genvideo.audio.runtime import prepare_project, project_cells, shift_cues
+from genvideo.utils import clip_fts
 from genvideo.utils.audio_mix import AudioPlan
+from genvideo.utils.clip_policy import (
+    adjust_options,
+    describe as describe_policy,
+    is_blocked,
+    materials_for_grids,
+    resolve as resolve_policy,
+)
 from genvideo.utils.clip_utils import (
-    EMBEDDING_CACHE_NAME,
     ClipInfo,
     clip_cache_path,
     cut_clip,
     cut_clip_from_master,
+    embedding_cache_path,
     load_audio_units,
     load_clips,
     rank_clips,
@@ -335,6 +343,40 @@ def _prefer_unused_films(options, used_videos):
     return fresh + [item for item in options if item[0].video_id in used_videos]
 
 
+def _apply_grid_policies(candidates, policies):
+    """
+    逐格套用文字覆盖策略（硬过滤 / 连续扣分 / 字卡提权）。
+
+    某格候选全被过滤时 adjust_options 会原样返回并给出回退标记——宁可这一格
+    出一点带字画面，也不能因为策略太严让整片失败。
+
+    参数:
+        candidates (list[list[tuple[ClipInfo, float]]]): 每格候选（按得分降序）
+        policies (list[dict]): 与格子一一对应的策略（clip_policy.resolve 的结果）
+
+    返回:
+        (候选, 被过滤掉的候选数, 回退的格数)
+    """
+    adjusted = []
+    dropped = 0
+    fallbacks = 0
+    for index, options in enumerate(candidates):
+        policy = policies[index] if index < len(policies) else None
+        if policy is None:
+            adjusted.append(options)
+            continue
+        kept, cut, fallback = adjust_options(options, policy)
+        dropped += cut
+        fallbacks += 1 if fallback else 0
+        if fallback:
+            print(
+                f"  格 {index + 1}/{len(candidates)}: 按「{policy['material']}」过滤后没有候选，"
+                f"回退为全部候选"
+            )
+        adjusted.append(kept)
+    return adjusted, dropped, fallbacks
+
+
 def _one_line(text, limit=120):
     """多行描述压成一行（超长截断），用于控制台日志"""
     flat = " ".join((text or "").split())
@@ -349,19 +391,24 @@ def _log_chosen_clip(index, total, start, end, item):
         f"  格 {index + 1}/{total}: {start:.2f}-{end:.2f}s ← clip {clip.clip_id}"
         f"（得分 {item['score']:.3f}，源 {clip.duration:.1f}s{note}）"
     )
+    text_score = f"{clip.text_score:.2f}" if clip.text_score is not None else "-"
     print(
         f"      影片: {clip.video_name or os.path.basename(clip.video_path)}"
         f"  源区间: {clip.start:.2f}-{clip.end:.2f}s"
         f"  内容: {clip.content or '-'}"
-        f"  标签: {'/'.join(clip.tags) or '-'}"
+        f"  镜头: {clip.shot_type or '-'}/{clip.pace or '-'}"
+        f"  文字: {text_score}"
+        f"  源声: {clip.source_audio or '-'}"
     )
+    print(f"      标签: {'/'.join(clip.tags) or '-'}")
     print(f"      描述: {_one_line(clip.description)}")
 
 
 def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache_dir,
                             stage_size, fps, transition_duration, encoder="auto",
                             preview_dir=None, audio_path=None, fit="cover",
-                            priority_videos=(), llm_config=None, script_text=None):
+                            priority_videos=(), llm_config=None, script_text=None,
+                            clip_options=None):
     """
     每个格子的字幕文字 → 匹配 semantic-video 切片 → 截取成背景视频。
 
@@ -376,6 +423,7 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         priority_videos (Sequence[int]): 开头几格优先用的影片 id，按格序对应
         llm_config (LLMConfig): 给定则让模型参与选片（策略层拼意图 + 重排候选）
         script_text (str): 原文稿；策略层要读全文
+        clip_options (dict): media.database 配置（retrieval / prompt / text_policy / ad_check）
 
     返回:
         (media_items, shot_points, shot_transitions)
@@ -388,20 +436,32 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
             "media.type=database 需要字幕文件：格子文字来自字幕，请提供 .srt 或用 --subtitles 指定。"
         )
 
+    options_config = clip_options or {}
+    retrieval = options_config.get("retrieval") or {}
+    prompt_config = options_config.get("prompt") or {}
+    policy_config = options_config.get("text_policy") or {}
+    budget_config = options_config.get("ad_check") or {}
+
     clips = load_clips(clip_db)
     texts = segment_texts(change_points, cues)
     total = len(change_points) - 1
 
-    # 策略层：模型读全文稿，把「这段要什么画面 / 不要什么画面」拼进检索文本
+    # 策略层：模型读全文稿 + 库容摘要，把「这段要什么画面 / 不要什么画面」拼进检索文本，
+    # 同时给出这一段的「素材需求」，交给文字覆盖策略决定带字画面的命运
+    sections = []
     if llm_config is not None:
-        texts, sections, design = direct_texts(texts, script_text, llm_config)
+        texts, sections, design = direct_texts(
+            texts, script_text, llm_config, prompt_config=prompt_config, library=clips
+        )
         if design:
             print(f"  视觉调性: {design}")
         if sections:
             for section in sections:
+                policy = resolve_policy(section.get("material") or "unspecified", policy_config)
                 print(
                     f"    #{section['from']}-{section['to']} {section['intent']}"
                     + (f"（避免: {'、'.join(section['avoid'])}）" if section["avoid"] else "")
+                    + f" [素材: {describe_policy(policy)}]"
                 )
 
     # 格尾转场（最后一格没有）：这一格最后一镜要让出这段重叠时长
@@ -414,8 +474,36 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         for index, (start, end) in enumerate(zip(change_points, change_points[1:]))
     ]
 
-    cache_path = os.path.join(clip_cache_dir, EMBEDDING_CACHE_NAME)
-    candidates = rank_clips(texts, clips, clip_model, cache_path=cache_path)
+    # 召回：v2 检索文本向量 + FTS 词汇名次融合（两套索引互不耦合）
+    version = str(retrieval.get("vector_version") or "v2")
+    fts_recall = int(retrieval.get("fts_recall") or 0)
+    fts_index = clip_fts.open_index(clip_db) if fts_recall > 0 else None
+    print(
+        f"  检索口径: {version} 向量"
+        + (f" + FTS 词汇召回（每格 {fts_recall} 条）" if fts_index else "（无 FTS 索引，纯向量）")
+    )
+    cache_path = embedding_cache_path(clip_cache_dir, version)
+    candidates = rank_clips(
+        texts,
+        clips,
+        clip_model,
+        cache_path=cache_path,
+        retrieval_version=version,
+        fts_index=fts_index,
+        fts_recall=fts_recall,
+        rrf_k=int(retrieval.get("rrf_k") or 60),
+        fts_weight=float(retrieval.get("fts_weight") or 0.0),
+    )
+
+    # 文字覆盖策略：先按意图过滤 / 扣分 / 提权，再按横竖版重排（否则重排会被重新排序冲掉）
+    materials = materials_for_grids(sections, len(candidates))
+    policies = [resolve_policy(material, policy_config) for material in materials]
+    candidates, policy_dropped, policy_fallbacks = _apply_grid_policies(candidates, policies)
+    if policy_dropped or policy_fallbacks:
+        print(
+            f"  文字覆盖策略: 过滤 {policy_dropped} 个候选"
+            + (f"，{policy_fallbacks} 格候选全被过滤已回退" if policy_fallbacks else "")
+        )
 
     # 横版成片优先挑横版切片、竖版成片优先挑竖版切片（只重排，不淘汰）
     candidates = _prefer_orientation(candidates, stage_size)
@@ -439,12 +527,18 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
     clip_library = {clip.clip_id: clip for clip in clips}
     if llm_config is not None:
         llm_picks = rerank_candidates(
-            texts, candidates, llm_config, library=clip_library
+            texts,
+            candidates,
+            llm_config,
+            library=clip_library,
+            prompt_config=prompt_config,
         )
         print(f"  选片重排: 采纳 {len(llm_picks)}/{total} 格")
 
     print("切片匹配:")
-    scanner = AdScanner(cache_path=os.path.join(clip_cache_dir, AD_CACHE_NAME))
+    scanner = AdScanner(
+        cache_path=os.path.join(clip_cache_dir, AD_CACHE_NAME), budget_config=budget_config
+    )
     cells = []
     ad_skipped = 0
     card_skipped = 0
@@ -462,7 +556,18 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         options = _prefer_unused_films(options, used_videos)
         # 模型的选择在「显式配置」之前生效：priority_videos 是用户点名的，必须最后说了算
         # （广告/文字卡过滤仍会把它筛掉，届时顺延下一个候选）
-        options = apply_pick(options, llm_picks.get(index), clip_library)
+        pick = llm_picks.get(index)
+        policy = policies[index] if index < len(policies) else None
+        if pick and policy is not None:
+            picked = clip_library.get(pick)
+            # 模型不知道这一格的素材需求会硬过滤文字覆盖，点名了违规切片就丢掉
+            if is_blocked(picked, policy):
+                print(
+                    f"  格 {index + 1}/{total}: 模型选的 clip {pick} 与素材需求"
+                    f"（{policy['material']}）冲突，已忽略"
+                )
+                pick = None
+        options = apply_pick(options, pick, clip_library)
         options = _prioritize_options(options, priority_videos, index, total)
         (clip, score), skipped, fallback = _pick_candidate(
             options, scanner, index, total, used_ids=used_ids
@@ -513,7 +618,8 @@ def _build_clip_media_items(change_points, cues, clip_db, clip_model, clip_cache
         cells.append({"index": index, "shots": shots, "text": texts[index]})
 
     print(
-        f"画面预检: 抽帧 {scanner.checked} 个片段（缓存命中 {scanner.cached} 个），"
+        f"画面预检: 抽帧 {scanner.checked} 个片段（缓存命中 {scanner.cached} 个，"
+        f"共 {scanner.frames} 帧，按库内事实少抽 {scanner.saved_frames} 帧），"
         f"跳过 {ad_skipped} 个疑似广告"
         + (f"、{card_skipped} 个文字卡" if card_skipped else "")
         + (f"，{fallbacks} 个格子全部候选疑似广告（仍按最高分使用）" if fallbacks else "")
@@ -693,6 +799,7 @@ def create_slideshow(media_items, audio_path, output_path,
                      clip_model=DEFAULT_MEDIA_DATABASE["model"],
                      clip_cache_dir=DEFAULT_MEDIA_DATABASE["cache_dir"],
                      preview_dir=None, clip_fit="cover", clip_priority_videos=(),
+                     clip_options=None,
                      audio_mode="llm", script_file=None, audio_spec_path=None,
                      audio_llm=None, clip_llm=None, script_only=False,
                      title_options=None, outro_options=None):
@@ -728,6 +835,7 @@ def create_slideshow(media_items, audio_path, output_path,
         preview_dir (str): 给定则只出选片预览（HTML + 快剪视频）并直接返回，不渲染成片
         clip_fit (str): 切片背景的画面填充方式 cover/contain/fill
         clip_priority_videos (Sequence[int]): 开头几格优先用的影片 id（media.database.priority_videos）
+        clip_options (dict): media.database 配置（检索口径 / 提示词载荷 / 文字覆盖策略 / 抽帧预算）
         audio_mode (str): 编排模式 embedding（向量 + 启发式）| llm（模型读文稿编排），取自 config.yaml 顶层 mode
         script_file (str): 工程文件路径（两种模式都写这里；None = output/script.yaml）
         audio_spec_path (str): 现成的工程文件，给了就直接用它、不再编排
@@ -936,6 +1044,7 @@ def create_slideshow(media_items, audio_path, output_path,
             priority_videos=clip_priority_videos,
             llm_config=clip_llm,
             script_text=script_text,
+            clip_options=clip_options,
         )
         # 片头底色：从正文第一镜抽一帧压暗做底，避免开场是纯黑屏
         if title_item and (title_options or {}).get("background_mode") != "color":
@@ -1621,6 +1730,7 @@ def main(argv=None):
         preview_dir=PREVIEW_DIR,
         clip_fit=FULLSCREEN_FIT,
         clip_priority_videos=CLIP_PRIORITY_VIDEOS,
+        clip_options=DATABASE_CFG,
         audio_mode=MODE,
         script_file=SCRIPT_FILE,
         audio_spec_path=AUDIO_SPEC_PATH,

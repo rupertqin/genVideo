@@ -1,9 +1,10 @@
 """
 semantic-video 切片背景
 
-把 semantic-video 的 SQLite 当只读数据库使用（assets / units 两表）：
-    - load_clips: 查询视频切片（源视频路径 / 起止时间 / 语义描述 / 内容类型 / 标签）
+把 semantic-video 的 SQLite 当只读数据库使用（assets / units / tags 等表）：
+    - load_clips: 查询视频切片（源视频路径 / 起止时间 / 语义描述 / 镜头与内容事实 / 标签）
     - load_audio_units: 查询音效素材（BGM / 音效，含响度、时长）
+    - retrieval_text: 描述四段 + 库内事实 + 标签拼成的检索文本（v2 向量口径）
     - segment_texts: 按切换点切出的「格子」收集落在该格内的字幕文字
     - match_clips: 格子文字与切片描述做向量相似度打分，取 top-1
     - cut_clip: 按切片起止时间从源视频截取并转码成背景片段（带缓存）
@@ -20,7 +21,7 @@ import re
 import sqlite3
 import subprocess
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -33,6 +34,24 @@ REQUIRED_TABLES = ("assets", "units")
 
 EMBEDDING_CACHE_NAME = "embeddings.npz"
 
+# v2 检索文本（描述 + 库内事实 + 标签）另存一份向量缓存，与 v1 描述向量互不覆盖
+EMBEDDING_CACHE_V2_NAME = "embeddings_v2.npz"
+
+# 检索文本版本：v1 = 只用描述；v2 = 描述四段 + 镜头/内容事实 + 各维度标签
+RETRIEVAL_TEXT_VERSION = "v2"
+
+# 检索默认参数：与 config.yaml 的 media.database.retrieval 同源
+DEFAULT_RETRIEVAL: Dict[str, Any] = {
+    # v2 = 完整检索文本；改回 v1 只影响本侧向量口径（旧缓存仍可用）
+    "vector_version": RETRIEVAL_TEXT_VERSION,
+    # 每格从 FTS 词汇索引取多少条候选（0 = 关闭词汇召回）
+    "fts_recall": 30,
+    # RRF 衰减常数：越大名次之间差距越小
+    "rrf_k": 60,
+    # FTS 第一名最多能加多少分（与时长惩罚上限 0.1 同量级）
+    "fts_weight": 0.08,
+}
+
 # 切片段缓存版本：编码参数/文件名规则变化时递增，避免复用旧片导致新参数不生效
 CLIP_CACHE_VERSION = "v4"
 
@@ -42,6 +61,42 @@ PLACEHOLDER_DESCRIPTIONS = {"无", "none", "n/a", "null"}
 
 # 结构化描述（场景/人物/动作/叙事）的字段名，用于识别「四个字段全为无」的空壳单元
 STRUCTURED_LABELS = ("场景", "人物", "动作", "叙事")
+
+# 库内视频语义事实的中文写法。这些值由 semantic-video 的 CV 规则推导（不是模型幻觉），
+# 拼进检索文本后，「镜头怎么动 / 节奏快慢 / 画面有没有字」也能参与匹配，
+# 而不是只靠一句语义描述去猜。
+CONTENT_LABELS = {
+    "b_roll": "空镜/叙事画面",
+    "text_overlay": "画面含文字或字幕",
+    "title_card": "文字标题卡",
+    "talking_head": "人物口播",
+}
+SHOT_LABELS = {
+    "static": "固定镜头",
+    "smooth": "平稳运镜",
+    "dynamic": "动态镜头",
+}
+PACE_LABELS = {
+    "fast_cut": "快切",
+    "normal": "常速",
+    "slow": "慢节奏",
+    "long_take": "长镜头",
+}
+SOURCE_AUDIO_LABELS = {
+    "silence": "静音",
+    "speech": "带人声",
+    "music": "带音乐",
+    "mixed": "人声与音乐混杂",
+    "no_audio": "无音轨",
+}
+
+# 视频侧参与检索与提示的标签维度（顺序即展示顺序）
+VIDEO_TAG_DIMENSIONS: Tuple[str, ...] = (
+    "景别", "运镜", "光线", "色调", "字幕", "内容", "动态", "情绪",
+)
+
+# 四段式描述的字段分隔（「场景：」「人物:」都认）
+_DESCRIPTION_FIELD_RE = re.compile(r"(场景|人物|动作|叙事)\s*[：:]")
 
 
 def _is_placeholder_description(description: str) -> bool:
@@ -58,7 +113,7 @@ def _is_placeholder_description(description: str) -> bool:
 
 @dataclass
 class ClipInfo:
-    """semantic-video 的一个切片"""
+    """semantic-video 的一个视频切片"""
 
     clip_id: str
     video_path: str
@@ -72,6 +127,21 @@ class ClipInfo:
     video_id: int = 0
     video_width: int = 0
     video_height: int = 0
+    # 库内语义事实（semantic-video 由运动量 / 文字占比 / 音频占比等规则推导，
+    # 可直接当硬事实用；老库缺这些列时留空，不影响主流程）
+    unit_id: int = 0
+    shot_type: str = ""            # static | smooth | dynamic
+    pace: str = ""                 # fast_cut | normal | slow | long_take
+    source_audio: str = ""         # silence | speech | music | mixed | no_audio（源片自带的声音）
+    suggested_use: str = ""        # 库给剪辑师的使用建议文案
+    text_score: Optional[float] = None       # 整幅画面的文字占比
+    lower_text_score: Optional[float] = None  # 底部文字占比（≈ 字幕）
+    brightness: Optional[float] = None
+    motion: Optional[float] = None
+    is_bw: bool = False
+    thumbnail_path: str = ""
+    # 结构化标签（含维度 / 来源 / 可信状态），tags 是其中可信的部分
+    tag_details: Tuple["TagDetail", ...] = ()
 
 
 def _open_db(db_path: Optional[str]):
@@ -108,9 +178,70 @@ def _open_db(db_path: Optional[str]):
     return connection, tables
 
 
+def _optional_float(value) -> Optional[float]:
+    """库里的数值列可能为空：空值保持 None，交给调用方决定缺省"""
+    return float(value) if value is not None else None
+
+
+def _read_unit_tags(connection, tables) -> Dict[int, List["TagDetail"]]:
+    """
+    读 unit_tags → ``{unit_id: [TagDetail]}``（只排除 rejected）。
+
+    老库可能没有 tags.category / unit_tags.source/status/score 列，缺什么降级成空串，
+    这样同一次查询既能服务新库也能服务历史库。
+    """
+    if "unit_tags" not in tables or "tags" not in tables:
+        return {}
+    tag_columns = {row[1] for row in connection.execute("PRAGMA table_info(tags)")}
+    link_columns = {row[1] for row in connection.execute("PRAGMA table_info(unit_tags)")}
+    category_column = "t.category" if "category" in tag_columns else "''"
+    source_column = "ut.source" if "source" in link_columns else "''"
+    status_column = "ut.status" if "status" in link_columns else "''"
+    score_column = "ut.score" if "score" in link_columns else "NULL"
+
+    details: Dict[int, List["TagDetail"]] = {}
+    for row in connection.execute(
+        f"""
+        SELECT ut.unit_id, t.name, {category_column}, {source_column},
+               {status_column}, {score_column}
+        FROM unit_tags ut
+        JOIN tags t ON t.id = ut.tag_id
+        WHERE COALESCE(ut.status, '') <> 'rejected'
+        """
+    ):
+        name = (row[1] or "").strip()
+        if not name:
+            continue
+        details.setdefault(row[0], []).append(
+            TagDetail(
+                name=name,
+                category=(row[2] or "").strip(),
+                source=(row[3] or "").strip(),
+                status=(row[4] or "").strip(),
+                score=_optional_float(row[5]),
+            )
+        )
+    return details
+
+
+def _video_tag_names(details: Sequence["TagDetail"]) -> List[str]:
+    """
+    视频标签名：可信的排前面，历史标签（status 为空、CV 规则产出）按可用处理。
+
+    只有「没有可信度标注就不可信」的仲裁语义属于音频侧（CLAP 分差太小才 uncertain），
+    视频侧 1.6 万条历史标签本来就没写 status，不能一刀切丢掉。
+    """
+    names = [tag.name for tag in details if tag.reliable or not tag.status]
+    return list(dict.fromkeys(names)) or [tag.name for tag in details]
+
+
 def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
     """
     只读查询 semantic-video 的切片库。
+
+    除了描述与标签，还读库内已标好的语义事实（镜头类型 / 节奏 / 源声 / 文字占比 /
+    建议用途），供检索文本、提示词与「意图驱动的文字覆盖策略」使用。老库缺这些列
+    时按 NULL 降级，不影响主流程。
 
     参数:
         db_path (str): SQLite 路径
@@ -125,11 +256,27 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
     """
     connection, tables = _open_db(db_path)
     try:
+        unit_columns = {row[1] for row in connection.execute("PRAGMA table_info(units)")}
+
+        def column(name: str) -> str:
+            """老库可能没有该列：缺失时用 NULL 占位，读出来就是空值"""
+            return f"u.{name}" if name in unit_columns else "NULL"
+
         rows = connection.execute(
-            """
+            f"""
             SELECT u.id AS unit_id, u.asset_id, u.idx,
                    a.path, a.name, a.width, a.height,
-                   u.start_time, u.end_time, u.description, u.content
+                   u.start_time, u.end_time, u.description, u.content,
+                   {column('shot_type')} AS shot_type,
+                   {column('pace')} AS pace,
+                   {column('audio')} AS source_audio,
+                   {column('suggested_use')} AS suggested_use,
+                   {column('text_score')} AS text_score,
+                   {column('lower_text_score')} AS lower_text_score,
+                   {column('brightness')} AS brightness,
+                   {column('motion')} AS motion,
+                   {column('is_bw')} AS is_bw,
+                   {column('thumbnail_path')} AS thumbnail_path
             FROM units u
             JOIN assets a ON a.id = u.asset_id
             WHERE a.kind = 'video'
@@ -137,23 +284,14 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
             """
         ).fetchall()
 
-        tag_map = {}
-        if "unit_tags" in tables and "tags" in tables:
-            for row in connection.execute(
-                """
-                SELECT ut.unit_id, t.name
-                FROM unit_tags ut
-                JOIN tags t ON t.id = ut.tag_id
-                WHERE COALESCE(ut.status, '') <> 'rejected'
-                """
-            ):
-                tag_map.setdefault(row[0], []).append(row[1])
+        tag_map = _read_unit_tags(connection, tables)
     finally:
         connection.close()
 
     clips: List[ClipInfo] = []
     skipped = {"empty_description": 0, "bad_time": 0, "missing_file": 0}
     exists_cache = {}
+    text_heavy = 0
     for row in rows:
         description = (row["description"] or "").strip()
         if _is_placeholder_description(description):
@@ -172,6 +310,10 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
             skipped["missing_file"] += 1
             continue
 
+        details = tuple(_sort_tags(tag_map.get(row["unit_id"], ())))
+        content = row["content"]
+        if content in ("text_overlay", "title_card"):
+            text_heavy += 1
         clips.append(
             ClipInfo(
                 clip_id=f"{row['asset_id']}-{row['idx']}",
@@ -180,12 +322,24 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
                 end=end,
                 duration=end - start,
                 description=description,
-                content=row["content"],
-                tags=tuple(tag_map.get(row["unit_id"], ())),
+                content=content,
+                tags=tuple(_video_tag_names(details)),
                 video_name=row["name"] or os.path.basename(video_path),
                 video_id=int(row["asset_id"]),
                 video_width=int(row["width"] or 0),
                 video_height=int(row["height"] or 0),
+                unit_id=int(row["unit_id"]),
+                shot_type=(row["shot_type"] or "").strip(),
+                pace=(row["pace"] or "").strip(),
+                source_audio=(row["source_audio"] or "").strip(),
+                suggested_use=(row["suggested_use"] or "").strip(),
+                text_score=_optional_float(row["text_score"]),
+                lower_text_score=_optional_float(row["lower_text_score"]),
+                brightness=_optional_float(row["brightness"]),
+                motion=_optional_float(row["motion"]),
+                is_bw=bool(row["is_bw"]),
+                thumbnail_path=(row["thumbnail_path"] or "").strip(),
+                tag_details=details,
             )
         )
 
@@ -195,11 +349,86 @@ def load_clips(db_path: Optional[str]) -> List[ClipInfo]:
         f"（跳过: 描述为空/占位 {skipped['empty_description']} / "
         f"时间无效 {skipped['bad_time']} / 源文件缺失 {skipped['missing_file']}）"
     )
+    if clips:
+        print(
+            f"  库内事实: 带文字/字幕 {text_heavy} 条、标题卡 "
+            f"{sum(1 for clip in clips if clip.content == 'title_card')} 条"
+            f"（供意图驱动的文字覆盖策略使用）"
+        )
     if not clips:
         raise RuntimeError(
             "切片库没有可用切片（源文件缺失或描述为空），请让 semantic-video 侧修数据后重试。"
         )
     return clips
+
+
+def split_description(description: str) -> Dict[str, str]:
+    """
+    把四段式描述拆成 ``{场景/人物/动作/叙事: 内容}``；不是四段式时返回空字典。
+
+    semantic-video 的 VLM 描述固定写「场景：…\\n人物：…\\n动作：…\\n叙事：…」，
+    拆开后才能丢掉「人物：无」这类空字段、按字段分配提示词额度。
+    """
+    text = (description or "").strip()
+    if not text:
+        return {}
+    matches = list(_DESCRIPTION_FIELD_RE.finditer(text))
+    if not matches:
+        return {}
+    fields: Dict[str, str] = {}
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        value = text[match.end() : end].strip()
+        if value:
+            fields[match.group(1)] = value
+    return fields
+
+
+def _tags_by_dimension(clip: ClipInfo) -> Dict[str, List[str]]:
+    """按标签维度分组（只保留视频维度，音频维度与选片无关）"""
+    grouped: Dict[str, List[str]] = {}
+    for tag in clip.tag_details:
+        if tag.category in VIDEO_TAG_DIMENSIONS:
+            grouped.setdefault(tag.category, []).append(tag.name)
+    return grouped
+
+
+def retrieval_text(clip: ClipInfo) -> str:
+    """
+    v2 检索文本：描述四段 + 库内镜头/内容事实 + 各维度标签。
+
+    纯描述做向量时，「镜头在动 / 是慢节奏 / 画面带字」这些事实完全没参与匹配；
+    拼进来之后，旁白提到「夜晚」「孤独」时对应光线/情绪标签也能贡献相似度。
+    用中文短语而不是库里的英文枚举（b_roll / long_take），中文句向量模型更认这个。
+    """
+    parts: List[str] = []
+    fields = split_description(clip.description)
+    if fields:
+        # 「人物：无」这类空字段不进检索文本：它对相似度只有噪声，占篇幅不占信息
+        parts.extend(
+            f"{name}：{value}" for name, value in fields.items() if value.strip() != "无"
+        )
+    if not parts and (clip.description or "").strip():
+        parts.append(clip.description.strip())
+
+    facts = []
+    if clip.content:
+        facts.append(CONTENT_LABELS.get(clip.content, clip.content))
+    if clip.shot_type:
+        facts.append(SHOT_LABELS.get(clip.shot_type, clip.shot_type))
+    if clip.pace:
+        facts.append(PACE_LABELS.get(clip.pace, clip.pace))
+    if clip.source_audio:
+        facts.append(SOURCE_AUDIO_LABELS.get(clip.source_audio, clip.source_audio))
+    if facts:
+        parts.append("画面：" + "、".join(facts))
+
+    grouped = _tags_by_dimension(clip)
+    for dimension in VIDEO_TAG_DIMENSIONS:
+        names = grouped.get(dimension)
+        if names:
+            parts.append(f"{dimension}：" + "、".join(dict.fromkeys(names)))
+    return "\n".join(part for part in parts if part).strip()
 
 
 # 音频素材的五类角色（与 semantic-video 的 units.audio_role 对齐）
@@ -240,24 +469,30 @@ ROLE_HINTS: Tuple[Tuple[str, str], ...] = (
 
 
 @dataclass(frozen=True)
-class AudioTag:
+class TagDetail:
     """
-    素材库的一条音频标签。
+    素材库的一条标签（音频 / 视频共用）。
 
-    semantic-video 按维度独立排名（乐器 / 事件 / 情绪 / 风格 / 质感 / 结构 / 来源 /
-    用途 / 节奏 / 人声特征），每个维度各有门槛，`status` 说明可信度：
+    semantic-video 按维度独立排名（音频：乐器 / 事件 / 情绪 / 风格 / 质感 / 结构 /
+    来源 / 用途 / 节奏 / 人声特征；视频：景别 / 运镜 / 光线 / 色调 / 字幕 / 内容 /
+    动态 / 情绪），每个维度各有门槛，`status` 说明可信度：
     confirmed（人工确认）/ detected（过门槛）/ uncertain（维度内前两名太近，可疑）。
+    视频侧的历史标签没有写 status，表示「没有可信度标注」而不是「不可信」。
     """
 
     name: str
     category: str = ""
     source: str = ""            # clap / vlm / cv / user
-    status: str = ""            # confirmed / detected / uncertain
+    status: str = ""            # confirmed / detected / uncertain（空 = 未标注）
     score: Optional[float] = None
 
     @property
     def reliable(self) -> bool:
         return self.status in ("confirmed", "detected")
+
+
+# 音频侧长期用这个名字；泛化后保留别名，避免音频调用方跟着改名
+AudioTag = TagDetail
 
 
 @dataclass
@@ -307,6 +542,16 @@ TAG_CATEGORY_ORDER: Tuple[str, ...] = (
     "结构",
     "用途",
     "人声特征",
+    # 视频维度：先「怎么拍的」（景别/运镜），再「什么光色」，最后是文字与内容
+    "景别",
+    "运镜",
+    "光线",
+    "色调",
+    "字幕",
+    "内容",
+    "动态",
+    "镜头",
+    "其他",
 )
 
 
@@ -405,37 +650,7 @@ def load_audio_units(db_path: Optional[str]) -> List[AudioUnit]:
             """
         ).fetchall()
 
-        tag_map: Dict[int, List[AudioTag]] = {}
-        if "unit_tags" in tables and "tags" in tables:
-            tag_columns = {row[1] for row in connection.execute("PRAGMA table_info(tags)")}
-            link_columns = {
-                row[1] for row in connection.execute("PRAGMA table_info(unit_tags)")
-            }
-            category_column = "t.category" if "category" in tag_columns else "''"
-            source_column = "ut.source" if "source" in link_columns else "''"
-            status_column = "ut.status" if "status" in link_columns else "''"
-            score_column = "ut.score" if "score" in link_columns else "NULL"
-            for row in connection.execute(
-                f"""
-                SELECT ut.unit_id, t.name, {category_column}, {source_column},
-                       {status_column}, {score_column}
-                FROM unit_tags ut
-                JOIN tags t ON t.id = ut.tag_id
-                WHERE COALESCE(ut.status, '') <> 'rejected'
-                """
-            ):
-                name = (row[1] or "").strip()
-                if not name:
-                    continue
-                tag_map.setdefault(row[0], []).append(
-                    AudioTag(
-                        name=name,
-                        category=(row[2] or "").strip(),
-                        source=(row[3] or "").strip(),
-                        status=(row[4] or "").strip(),
-                        score=float(row[5]) if row[5] is not None else None,
-                    )
-                )
+        tag_map = _read_unit_tags(connection, tables)
     finally:
         connection.close()
 
@@ -563,9 +778,48 @@ def segment_texts(change_points: Sequence[float], cues: Sequence[SubtitleCue]) -
 
 
 def _description_key(model_name: str, clip: ClipInfo) -> str:
-    """向量缓存 key：模型 + 切片 + 描述指纹"""
+    """v1 向量缓存 key：模型 + 切片 + 描述指纹（旧缓存原样命中）"""
     digest = hashlib.sha1(clip.description.encode("utf-8")).hexdigest()[:16]
     return f"{model_name}|{clip.clip_id}|{digest}"
+
+
+def _retrieval_key(model_name: str, clip: ClipInfo) -> str:
+    """v2 向量缓存 key：版本 + 模型 + 切片 + 检索文本指纹（描述或标签变了就重编）"""
+    digest = hashlib.sha1(retrieval_text(clip).encode("utf-8")).hexdigest()[:16]
+    return f"{RETRIEVAL_TEXT_VERSION}|{model_name}|{clip.clip_id}|{digest}"
+
+
+def _clip_key(model_name: str, clip: ClipInfo, version: str) -> str:
+    """按检索口径取缓存 key"""
+    if version == RETRIEVAL_TEXT_VERSION:
+        return _retrieval_key(model_name, clip)
+    return _description_key(model_name, clip)
+
+
+def _cache_prefix(model_name: str, version: str) -> str:
+    """缓存写入时的前缀：只覆盖当前口径的条目，另一口径原样保留"""
+    if version == RETRIEVAL_TEXT_VERSION:
+        return f"{RETRIEVAL_TEXT_VERSION}|{model_name}|"
+    return f"{model_name}|"
+
+
+def _clip_text(clip: ClipInfo, version: str) -> str:
+    """编码用的切片文本：v1 只用描述，v2 用「描述 + 库内事实 + 标签」"""
+    if version == RETRIEVAL_TEXT_VERSION:
+        return retrieval_text(clip)
+    return clip.description
+
+
+def embedding_cache_path(cache_dir: str, version: str = "v1") -> str:
+    """
+    向量缓存文件：v1（描述向量）与 v2（完整检索文本向量）各存一份，互不覆盖。
+
+    v1 保留是为了能在 config 里把 retrieval.vector_version 改回 v1 对照旧口径，
+    也是「FTS 与向量检索各自独立索引」的落点——FTS 直接用库里的 units_fts，
+    不参与任何本地缓存。
+    """
+    name = EMBEDDING_CACHE_V2_NAME if version == RETRIEVAL_TEXT_VERSION else EMBEDDING_CACHE_NAME
+    return os.path.join(cache_dir, name)
 
 
 def _pick_device() -> str:
@@ -620,17 +874,16 @@ def _load_cache(cache_path: Optional[str]) -> dict:
         return {}
 
 
-def _save_cache(cache_path: Optional[str], cache: dict, model_name: Optional[str] = None) -> None:
+def _save_cache(cache_path: Optional[str], cache: dict, prefix: str = "") -> None:
     """写回 npz 向量缓存
 
-    npz 只能存同维度的二维数组，而缓存 key 带模型名（``模型|切片|指纹``），
-    换模型后旧模型的向量会和新向量混在同一个 dict 里，vstack 会因维度不一致报错。
-    所以给了 model_name 时只写当前模型的条目，旧模型的向量随本次覆盖丢弃
-    （切回旧模型时按需重新编码即可）。
+    npz 只能存同维度的二维数组，而缓存 key 带「版本 + 模型」（``v2|模型|切片|指纹``），
+    换模型或换检索口径后旧向量会和新向量混在同一个 dict 里，vstack 会因维度不一致报错。
+    所以只写 ``prefix`` 命中的条目：换模型 / 换口径时旧条目随本次覆盖丢弃
+    （切回去时按需重新编码即可），另一份缓存文件（v1 / v2）不受影响。
     """
     if not cache_path or not cache:
         return
-    prefix = f"{model_name}|" if model_name else ""
     items = [(key, vec) for key, vec in cache.items() if key.startswith(prefix)]
     if not items:
         return
@@ -652,25 +905,66 @@ def _similarity_scores(
     model_name: str,
     cache_path: Optional[str],
     encoder,
+    version: str = "v1",
 ) -> np.ndarray:
-    """格子文本 × 切片描述的余弦相似度矩阵（切片向量走 npz 缓存）"""
+    """格子文本 × 切片文本的余弦相似度矩阵（切片向量走 npz 缓存，v1/v2 各自一份）"""
     encoder = encoder or _load_encoder(model_name)
     cache = _load_cache(cache_path)
+    key_of = lambda clip: _clip_key(model_name, clip, version)  # noqa: E731
 
-    missing = [
-        (index, clip)
-        for index, clip in enumerate(clips)
-        if _description_key(model_name, clip) not in cache
-    ]
+    missing = [(index, clip) for index, clip in enumerate(clips) if key_of(clip) not in cache]
     if missing:
-        vectors = _encode(encoder, [clip.description for _, clip in missing])
+        vectors = _encode(encoder, [_clip_text(clip, version) for _, clip in missing])
         for (_, clip), vector in zip(missing, vectors):
-            cache[_description_key(model_name, clip)] = vector
-        _save_cache(cache_path, cache, model_name)
+            cache[key_of(clip)] = vector
+        _save_cache(cache_path, cache, _cache_prefix(model_name, version))
+        if version == RETRIEVAL_TEXT_VERSION:
+            print(f"  检索向量: 新编码 {len(missing)} 条（{version} 口径，之后走缓存）")
 
-    clip_vectors = np.vstack([cache[_description_key(model_name, clip)] for clip in clips])
+    clip_vectors = np.vstack([cache[key_of(clip)] for clip in clips])
     segment_vectors = _encode(encoder, texts)
     return segment_vectors @ clip_vectors.T
+
+
+def _fuse_fts(
+    scores: np.ndarray,
+    texts: Sequence[str],
+    clips: Sequence[ClipInfo],
+    fts_index,
+    fts_recall: int,
+    rrf_k: int,
+    fts_weight: float,
+) -> np.ndarray:
+    """
+    把 FTS 词汇召回的名次按 RRF 形式加到向量分上（名次级融合，不混尺度）。
+
+    向量的余弦在 0~1，FTS 的 bm25 无上界，直接相加会互相淹没；所以只看名次：
+    第 1 名加满 ``fts_weight``，第 r 名按 (k+1)/(k+r) 衰减——权重仍然是「最多能加多少分」，
+    量级与时长惩罚（上限 0.1）可比，内容匹配明显更好的切片仍能胜出。
+    """
+    if fts_index is None or fts_recall <= 0 or fts_weight <= 0:
+        return scores
+    unit_to_index = {clip.unit_id: index for index, clip in enumerate(clips) if clip.unit_id}
+    if not unit_to_index:
+        return scores
+
+    fused = scores.copy()
+    hits = 0
+    for row, text in enumerate(texts):
+        try:
+            matched = fts_index.search(text, fts_recall)
+        except Exception as error:  # 库表异常不该让选片整体失败
+            print(f"  FTS 词汇召回失败（{error}），本格退回纯向量")
+            continue
+        for rank, unit_id in enumerate(matched, start=1):
+            index = unit_to_index.get(int(unit_id))
+            if index is None:
+                continue
+            fused[row, index] += fts_weight * (rrf_k + 1) / (rrf_k + rank)
+            hits += 1
+    if hits:
+        print(f"  FTS 词汇召回: 命中 {hits} 条候选（每格最多取 {fts_recall} 条）")
+    return fused
 
 
 def rank_clips(
@@ -680,9 +974,14 @@ def rank_clips(
     cache_path: Optional[str] = None,
     needs: Optional[Sequence[float]] = None,
     encoder=None,
+    retrieval_version: str = "v1",
+    fts_index=None,
+    fts_recall: int = 0,
+    rrf_k: int = 60,
+    fts_weight: float = 0.0,
 ) -> List[List[Tuple[ClipInfo, float]]]:
     """
-    每个格子按「内容相似度 - 时长不足惩罚」排序候选切片。
+    每个格子按「内容相似度 + FTS 名次加分 - 时长不足惩罚」排序候选切片。
 
     时长项：cover = min(clip.duration / need, 1)，得分减去
     DURATION_PENALTY_MAX × (1 - cover)——够长的候选不扣分，越短扣得越多。
@@ -695,6 +994,12 @@ def rank_clips(
         cache_path (str): 切片向量缓存（npz）；None 表示不缓存
         needs (Sequence[float]): 每个格子需要的时长（秒）；None 表示不考虑时长
         encoder: 可注入的编码器（测试用），需支持 encode(texts, ...) 返回二维数组
+        retrieval_version (str): v1 只用描述，v2 用「描述 + 库内事实 + 标签」
+        fts_index: 词汇召回索引（需实现 ``search(text, limit) -> list[unit_id]``）；
+            None 表示不做词汇召回
+        fts_recall (int): 每格从 FTS 取多少条（0 = 关闭）
+        rrf_k (int): RRF 衰减常数，越大名次间差距越小
+        fts_weight (float): FTS 第一名最多能加多少分
 
     返回:
         list[list[tuple[ClipInfo, float]]]: 与 texts 一一对应，每格是按得分降序的候选
@@ -706,7 +1011,10 @@ def rank_clips(
     if needs is not None and len(needs) != len(texts):
         raise ValueError(f"needs 数量({len(needs)})与格子数({len(texts)})不一致")
 
-    scores = _similarity_scores(texts, clips, model_name, cache_path, encoder)
+    scores = _similarity_scores(
+        texts, clips, model_name, cache_path, encoder, version=retrieval_version
+    )
+    scores = _fuse_fts(scores, texts, clips, fts_index, fts_recall, rrf_k, fts_weight)
     if needs is not None:
         durations = np.array([clip.duration for clip in clips], dtype=np.float32)
         need_array = np.array(needs, dtype=np.float32)

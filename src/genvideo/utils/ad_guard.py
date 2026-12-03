@@ -24,17 +24,26 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass
-from typing import Iterable, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
 from genvideo.utils.clip_utils import ClipInfo
 
 AD_CACHE_NAME = "ad_checks.json"
 
-# 关键词表 / 判定规则版本：改动时递增，让旧缓存失效（v2 起同时缓存文字卡判定）
-KEYWORD_VERSION = "2"
+# 关键词表 / 判定规则版本：改动时递增，让旧缓存失效（v3 起抽帧预算随库内事实变化）
+KEYWORD_VERSION = "3"
 
 # 单切片最多抽多少帧（关键帧过多时抽稀）
 MAX_FRAMES = 40
+
+# 抽帧预算默认值：与 config.yaml 的 media.database.ad_check 同源。
+# 库内已判定「干净空镜」的切片（content=b_roll 且文字占比很低）不需要 40 帧去查文字卡，
+# 但广告关键词检测照跑——文字覆盖检测与广告识别是两件事。
+DEFAULT_AD_CHECK: Dict[str, Any] = {
+    "clean_broll_frames": 8,
+    "default_frames": MAX_FRAMES,
+    "clean_text_score": 0.04,
+}
 
 # 博彩专用词：命中任意一个直接判广告
 STRONG_KEYWORDS: Tuple[str, ...] = (
@@ -306,17 +315,39 @@ class AdScanner:
         self,
         cache_path: Optional[str] = None,
         max_frames: int = MAX_FRAMES,
+        budget_config: Optional[dict] = None,
     ):
         self.cache_path = cache_path
         self.max_frames = max_frames
+        self.budget_config = budget_config or DEFAULT_AD_CHECK
         self.checked = 0
         self.cached = 0
+        self.frames = 0
+        self.saved_frames = 0
         self._save_warned = False
         self._cache = _load_cache(cache_path)
+
+    def _frame_budget(self, clip: ClipInfo) -> int:
+        """
+        抽帧预算：库里已判定为「干净空镜」的切片少抽几帧。
+
+        判据只用库内事实（content + text_score），不需要额外探测；词汇/文字密集的
+        切片保持默认预算，因为广告词就藏在这些文字里。
+        """
+        default = int(self.budget_config.get("default_frames") or self.max_frames)
+        clean = int(self.budget_config.get("clean_broll_frames") or default)
+        threshold = float(self.budget_config.get("clean_text_score") or 0.0)
+        text_score = clip.text_score or 0.0
+        if (clip.content or "") == "b_roll" and text_score < threshold:
+            return max(1, min(clean, default))
+        return default
 
     def check(self, clip: ClipInfo, need: Optional[float] = None) -> AdVerdict:
         """
         判定切片是否含广告文字 / 是不是只有居中文字的文字卡。
+
+        文字卡判定优先用库内事实（content=title_card 直接算卡；content=b_roll 且
+        文字占比很低直接不算卡），省掉无谓的位置判定；**广告关键词检测照常执行**。
 
         参数:
             clip (ClipInfo): 切片
@@ -338,17 +369,25 @@ class AdScanner:
                 bool(cached.get("card")),
             )
 
-        frames = sample_frames(clip, self.max_frames, end=end)
+        budget = self._frame_budget(clip)
+        self.saved_frames += max(0, self.max_frames - budget)
+        frames = sample_frames(clip, budget, end=end)
         texts = []
         card_frames = 0
+        # 库内事实能直接下结论时不再逐帧判卡（广告词仍逐帧 OCR）
+        known_card = (clip.content or "") == "title_card"
+        known_clean = (clip.content or "") == "b_roll" and (
+            clip.text_score or 0.0
+        ) < float(self.budget_config.get("clean_text_score") or 0.0)
         for frame in frames:
             lines = ocr_lines(frame)
             texts.append("\n".join(line[0] for line in lines))
-            if is_text_card(lines):
+            if not known_clean and not known_card and is_text_card(lines):
                 card_frames += 1
         hits = match_ad_words(texts)
         # 过半画面都是文字卡才算：片段里偶尔闪一下标题卡不影响使用
-        is_card = bool(frames) and card_frames * 2 >= len(frames)
+        is_card = known_card or (bool(frames) and card_frames * 2 >= len(frames))
+        self.frames += len(frames)
         self.checked += 1
         if frames:
             self._cache[key] = {

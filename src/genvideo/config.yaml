@@ -68,6 +68,60 @@ media:
     #   [7, 8] = 第 1 格优先影片 7（昆德拉）、第 2 格优先影片 8（拉康）
     # 只影响候选排序：该影片没有可用切片（广告过滤/时长不够）时退回正常匹配
     priority_videos: [7, 8]
+
+    # ---- 检索：向量口径 与 FTS 词汇召回（两套索引互不耦合）----
+    retrieval:
+      # v2 = 描述四段 + 镜头/内容事实 + 各维度标签（存 embeddings_v2.npz）
+      # v1 = 只用描述（旧缓存 embeddings.npz，改回 v1 可直接对照旧口径）
+      vector_version: v2
+      # 每格从 units_fts 取多少条词汇候选（0 = 关闭词汇召回，只走向量）
+      fts_recall: 30
+      # RRF 衰减常数：越大，名次之间的加分差距越小
+      rrf_k: 60
+      # FTS 第一名最多能加多少分（量级参考：时长不足惩罚上限 0.1）
+      fts_weight: 0.08
+
+    # ---- 提示词载荷：喂给模型的信息量（切片的库内事实比描述可信）----
+    prompt:
+      # 描述四段各自能占多少字：动作/叙事是画面核心，额度最大；空字段直接丢
+      description_limits: {场景: 30, 人物: 20, 动作: 40, 叙事: 30}
+      # 不是四段式描述时的兜底额度
+      description_fallback_limit: 60
+      # 候选行附带哪些库内事实（列表即白名单，按此顺序输出）：
+      #   type=内容类型/建议用途 | shot=镜头/节奏 | framing=景别 | movement=运镜
+      #   light=光线色调 | text=文字占比 | audio=源声 | tags=内容/动态/情绪标签
+      fields: [type, shot, framing, movement, light, text, audio]
+      # 策略层提示词里的库容摘要（影片数 / 标签分布），避免索要库里没有的画面
+      library_digest: {films: 8, tags: 6}
+
+    # ---- 意图驱动的文字覆盖策略 ----
+    # 策略层为每段判一个素材需求，再按 materials 映射到 modes 里的处理方式。
+    # text_score 是连续信号：扣分 = weight × max_penalty × min(1, text_score / reference)
+    text_policy:
+      reference_text_score: 0.09   # 库里 text_overlay 的中位文字占比（扣分在此处到顶）
+      max_penalty: 0.12            # 权重 1.0 时最多扣的分
+      filter_threshold: 0.18       # 硬过滤时文字占比红线（content 标成 b_roll 也挡）
+      modes:
+        hard_filter: {weight: 1.0, filter: true}   # 带字/字卡直接不用
+        strong_penalty: {weight: 1.0}              # 强降权，候选池不缩
+        soft_penalty: {weight: 0.4}                # 轻度降权
+        allow: {weight: 0.0}                       # 允许字幕，不扣分
+        prefer: {weight: 0.0, poster_boost: 0.06}  # 优先字卡（海报/标题段）
+        keep: {weight: 0.0}                        # 不干预，交给重排
+      materials:
+        cinematic_broll: hard_filter   # 干净的电影感空镜
+        news: allow                    # 新闻/报道：画面可以带字幕
+        poster: prefer                 # 海报/标题/封面：优先字卡
+        normal: soft_penalty           # 普通场景：轻度降权
+        unspecified: keep              # 未明确要求：保持候选，由重排决定
+
+    # ---- 画面预检抽帧预算（文字覆盖检测与广告识别是两件事，广告词照查）----
+    ad_check:
+      # 库内已判定「干净空镜」（content=b_roll 且文字占比低于下面阈值）时少抽几帧
+      clean_broll_frames: 8
+      # 其余切片保持原预算
+      default_frames: 40
+      clean_text_score: 0.04
 # 图片切换时机（二选一，min_pause / noise_threshold / min_interval 两种模式都生效）
 switch:
   mode: paragraph        # paragraph = 原文稿段落末尾切 | silence = 音频静音段切

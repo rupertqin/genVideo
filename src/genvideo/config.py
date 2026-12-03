@@ -6,6 +6,11 @@ import copy
 import os
 import re
 
+from genvideo.clip_director import DEFAULT_PROMPT
+from genvideo.utils.ad_guard import DEFAULT_AD_CHECK
+from genvideo.utils.clip_policy import DEFAULT_TEXT_POLICY
+from genvideo.utils.clip_utils import DEFAULT_RETRIEVAL
+
 
 class VideoSize:
     """视频尺寸预设类"""
@@ -171,6 +176,14 @@ DEFAULT_CONFIG = {
             # 开头几格优先用的影片（videos.id），按格序一一对应：
             # [7, 8] = 第 1 格优先影片 7、第 2 格优先影片 8；取不到就退回正常匹配
             "priority_videos": [],
+            # 检索：v2 完整检索文本向量 + FTS 词汇召回（两套索引互不耦合）
+            "retrieval": copy.deepcopy(DEFAULT_RETRIEVAL),
+            # 提示词载荷：描述四段额度、候选行附带哪些库内事实、库容摘要
+            "prompt": copy.deepcopy(DEFAULT_PROMPT),
+            # 意图驱动的文字覆盖策略：素材需求 → 过滤 / 降权 / 提权
+            "text_policy": copy.deepcopy(DEFAULT_TEXT_POLICY),
+            # 画面预检抽帧预算：干净空镜少抽，广告关键词检测照跑
+            "ad_check": copy.deepcopy(DEFAULT_AD_CHECK),
         },
     },
     # ---- 视频输出 ----

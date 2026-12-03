@@ -3,6 +3,7 @@ clip_utils.py 模块的单元测试（semantic-video 切片背景）
 
 用临时 SQLite 造表造数、注入假编码器、mock subprocess，不依赖真实库与模型。
 """
+import hashlib
 import os
 import sqlite3
 
@@ -151,6 +152,259 @@ class TestLoadClips:
 
         with pytest.raises(RuntimeError):
             load_clips(str(db_path))
+
+
+FACT_SCHEMA = """
+CREATE TABLE assets (
+    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'video', width INTEGER DEFAULT 0, height INTEGER DEFAULT 0
+);
+CREATE TABLE units (
+    id INTEGER PRIMARY KEY, asset_id INTEGER NOT NULL, idx INTEGER NOT NULL,
+    start_time REAL, end_time REAL, duration REAL,
+    shot_type TEXT, content TEXT, audio TEXT, pace TEXT, suggested_use TEXT,
+    brightness REAL, motion REAL, text_score REAL, lower_text_score REAL,
+    description TEXT, thumbnail_path TEXT, is_bw INTEGER DEFAULT 0,
+    UNIQUE(asset_id, idx)
+);
+CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, category TEXT);
+CREATE TABLE unit_tags (unit_id INTEGER, tag_id INTEGER, source TEXT, status TEXT, score REAL);
+"""
+
+
+def _make_fact_db(tmp_path):
+    """造一个「带语义事实列」的库：用于验证 shot_type/text_score/标签维度都被读到"""
+    video_file = tmp_path / "src.mp4"
+    video_file.write_bytes(b"")
+    db_path = tmp_path / "facts.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(FACT_SCHEMA)
+    conn.execute(
+        "INSERT INTO assets(id, path, name, kind) VALUES (1, ?, 'src.mp4', 'video')",
+        (str(video_file),),
+    )
+    conn.execute(
+        "INSERT INTO units(id, asset_id, idx, start_time, end_time, duration, shot_type,"
+        " content, audio, pace, suggested_use, brightness, motion, text_score,"
+        " lower_text_score, description, thumbnail_path, is_bw)"
+        " VALUES (11, 1, 0, 10, 20, 10, 'dynamic', 'text_overlay', 'speech', 'long_take',"
+        " '带字幕/说明的镜头', 42.5, 6.3, 0.11, 0.09,"
+        " '场景：夜晚的森林\n人物：无\n动作：推开木门\n叙事：孤独的旅程', '/tmp/t.jpg', 1)"
+    )
+    for index, (name, category, status) in enumerate(
+        [("中景", "景别", "detected"), ("夜晚", "光线", None), ("孤独", "情绪", "uncertain")],
+        start=1,
+    ):
+        conn.execute("INSERT INTO tags(id, name, category) VALUES (?, ?, ?)", (index, name, category))
+        conn.execute(
+            "INSERT INTO unit_tags(unit_id, tag_id, source, status) VALUES (11, ?, 'cv', ?)",
+            (index, status),
+        )
+    conn.commit()
+    conn.close()
+    return str(db_path)
+
+
+class TestClipFacts:
+    """视频切片的库内语义事实（镜头/节奏/文字占比/标签维度）"""
+
+    def test_reads_facts_and_tag_details(self, tmp_path):
+        clip = load_clips(_make_fact_db(tmp_path))[0]
+
+        assert clip.unit_id == 11
+        assert clip.shot_type == "dynamic"
+        assert clip.pace == "long_take"
+        assert clip.source_audio == "speech"
+        assert clip.suggested_use == "带字幕/说明的镜头"
+        assert clip.text_score == pytest.approx(0.11)
+        assert clip.lower_text_score == pytest.approx(0.09)
+        assert clip.brightness == pytest.approx(42.5)
+        assert clip.motion == pytest.approx(6.3)
+        assert clip.is_bw is True
+        assert clip.thumbnail_path == "/tmp/t.jpg"
+        # 排序：可信的在前，同组内按维度顺序（情绪在景别/光线之前）
+        assert [tag.name for tag in clip.tag_details] == ["中景", "孤独", "夜晚"]
+        assert clip.tag_details[0].category == "景别"
+
+    def test_unlabelled_tags_are_kept(self, tmp_path):
+        """视频历史标签没有 status（CV 规则产出），不能因为「没标注」就丢掉"""
+        clip = load_clips(_make_fact_db(tmp_path))[0]
+        assert "夜晚" in clip.tags          # status 为空，按可用处理
+        assert "中景" in clip.tags          # status=detected
+        assert "孤独" not in clip.tags      # uncertain 且同页有可信标签时不进 tags
+        assert "孤独" in [tag.name for tag in clip.tag_details]   # 但细节保留，便于排查
+
+    def test_legacy_db_without_fact_columns(self, tmp_path):
+        """老库没有这些列时照常加载，事实字段留空"""
+        db_path = _make_db(tmp_path, [(0, 10.0, 20.0, "一匹马在雾中拉车", "b_roll")])
+        clip = load_clips(db_path)[0]
+
+        assert clip.shot_type == "" and clip.pace == "" and clip.source_audio == ""
+        assert clip.text_score is None and clip.lower_text_score is None
+        assert clip.tag_details == () and clip.is_bw is False
+
+
+class TestSplitDescription:
+    """四段式描述拆分：提示词层才能按字段给额度、丢掉空字段"""
+
+    def test_splits_four_fields(self):
+        fields = clip_utils.split_description("场景：森林\n人物：无\n动作：推门\n叙事：离开")
+        assert fields == {"场景": "森林", "人物": "无", "动作": "推门", "叙事": "离开"}
+
+    def test_plain_description_returns_empty(self):
+        assert clip_utils.split_description("一匹马在雾中拉车") == {}
+        assert clip_utils.split_description("") == {}
+
+    def test_colon_variants(self):
+        """全角冒号与半角冒号都认"""
+        fields = clip_utils.split_description("场景:森林 动作：推门")
+        assert fields["场景"] == "森林"
+        assert fields["动作"] == "推门"
+
+
+class TestRetrievalText:
+    """v2 检索文本：描述 + 库内事实 + 标签（v1 只用描述）"""
+
+    def test_includes_facts_and_tags(self, tmp_path):
+        clip = load_clips(_make_fact_db(tmp_path))[0]
+        text = clip_utils.retrieval_text(clip)
+
+        assert "场景：夜晚的森林" in text
+        assert "人物：无" not in text              # 空字段不进检索文本
+        assert "画面含文字或字幕" in text          # content 的中文写法
+        assert "动态镜头" in text and "长镜头" in text
+        assert "景别：中景" in text and "光线：夜晚" in text
+
+    def test_plain_description_still_usable(self):
+        clip = ClipInfo("1-0", "/v.mp4", 0.0, 5.0, 5.0, "一匹马在雾中拉车", content="b_roll")
+        text = clip_utils.retrieval_text(clip)
+        assert "一匹马在雾中拉车" in text
+        assert "空镜/叙事画面" in text
+
+
+class _HashingEncoder:
+    """把任意文本映射成确定性向量，便于验证缓存口径（不依赖固定词表）"""
+
+    def __init__(self):
+        self.calls = []
+
+    def encode(self, texts, **kwargs):
+        self.calls.append(list(texts))
+        vectors = []
+        for text in texts:
+            digest = hashlib.md5(text.encode("utf-8")).digest()
+            vectors.append(np.frombuffer(digest, dtype=np.uint8).astype(np.float32) + 1.0)
+        return np.array(vectors, dtype=np.float32)
+
+
+class TestCacheVersioning:
+    """v1（描述向量）与 v2（完整检索文本向量）各存一份，互不覆盖"""
+
+    @staticmethod
+    def _clip():
+        return ClipInfo(
+            "1-0", "/v.mp4", 0.0, 5.0, 5.0,
+            "场景：森林\n人物：无", content="b_roll", unit_id=7, shot_type="static",
+        )
+
+    def test_v1_and_v2_use_separate_files(self, tmp_path):
+        v1_path = clip_utils.embedding_cache_path(str(tmp_path), "v1")
+        v2_path = clip_utils.embedding_cache_path(str(tmp_path), "v2")
+        assert v1_path != v2_path
+        assert v1_path.endswith("embeddings.npz")
+        assert v2_path.endswith("embeddings_v2.npz")
+
+        rank_clips(["森林"], [self._clip()], "m", cache_path=v1_path,
+                   encoder=_HashingEncoder(), retrieval_version="v1")
+        rank_clips(["森林"], [self._clip()], "m", cache_path=v2_path,
+                   encoder=_HashingEncoder(), retrieval_version="v2")
+
+        keys_v1 = [str(key) for key in np.load(v1_path)["keys"]]
+        keys_v2 = [str(key) for key in np.load(v2_path)["keys"]]
+        assert all(key.startswith("m|") for key in keys_v1)      # 旧口径前缀不变
+        assert all(key.startswith("v2|m|") for key in keys_v2)
+
+    def test_v2_cache_reused_on_second_run(self, tmp_path):
+        cache = clip_utils.embedding_cache_path(str(tmp_path), "v2")
+        first = _HashingEncoder()
+        rank_clips(["森林"], [self._clip()], "m", cache_path=cache,
+                   encoder=first, retrieval_version="v2")
+        assert len(first.calls[0]) == 1           # 首轮编码了切片检索文本
+
+        second = _HashingEncoder()
+        rank_clips(["森林"], [self._clip()], "m", cache_path=cache,
+                   encoder=second, retrieval_version="v2")
+        assert second.calls == [["森林"]]         # 切片走缓存，只编码格子文本
+
+
+class _FakeFtsIndex:
+    def __init__(self, unit_ids):
+        self.unit_ids = unit_ids
+        self.queries = []
+
+    def search(self, text, limit):
+        self.queries.append((text, limit))
+        return list(self.unit_ids)[:limit]
+
+
+class TestFtsFusion:
+    """FTS 词汇召回按名次加分（RRF 形式），关闭时结果与改动前一致"""
+
+    @staticmethod
+    def _clips():
+        return [
+            ClipInfo("1-0", "/v.mp4", 0.0, 5.0, 5.0, "马在雾中拉车", unit_id=1),
+            ClipInfo("1-1", "/v.mp4", 5.0, 10.0, 5.0, "一个人在房间里读书", unit_id=2),
+        ]
+
+    @staticmethod
+    def _encoder():
+        return _FakeEncoder({
+            "马在雾中拉车": np.array([1.0, 0.0], dtype=np.float32),
+            "一个人在房间里读书": np.array([0.0, 1.0], dtype=np.float32),
+            "讲到雾中的马": np.array([1.0, 0.0], dtype=np.float32),
+        })
+
+    def test_fts_hit_can_rerank(self):
+        """词汇命中给第一名加的分够大时，能把向量第二名的切片顶上来"""
+        ranked = rank_clips(
+            ["讲到雾中的马"], self._clips(), "m", cache_path=None, encoder=self._encoder(),
+            fts_index=_FakeFtsIndex([2]), fts_recall=10, fts_weight=1.5,
+        )
+        assert ranked[0][0][0].clip_id == "1-1"
+
+    def test_fts_weight_below_gap_keeps_content_winner(self):
+        """默认权重 0.08 时，内容明显更贴的切片仍排第一（词汇只做微调）"""
+        ranked = rank_clips(
+            ["讲到雾中的马"], self._clips(), "m", cache_path=None, encoder=self._encoder(),
+            fts_index=_FakeFtsIndex([2]), fts_recall=10, fts_weight=0.08,
+        )
+        assert ranked[0][0][0].clip_id == "1-0"
+
+    def test_fts_disabled_keeps_vector_order(self):
+        ranked = rank_clips(
+            ["讲到雾中的马"], self._clips(), "m", cache_path=None, encoder=self._encoder(),
+            fts_index=_FakeFtsIndex([2]), fts_recall=0, fts_weight=1.0,
+        )
+        assert ranked[0][0][0].clip_id == "1-0"
+
+    def test_unknown_units_ignored(self):
+        ranked = rank_clips(
+            ["讲到雾中的马"], self._clips(), "m", cache_path=None, encoder=self._encoder(),
+            fts_index=_FakeFtsIndex([999]), fts_recall=10, fts_weight=1.0,
+        )
+        assert ranked[0][0][0].clip_id == "1-0"
+
+    def test_index_error_does_not_break_ranking(self):
+        class _Broken:
+            def search(self, text, limit):
+                raise RuntimeError("no such table")
+
+        ranked = rank_clips(
+            ["讲到雾中的马"], self._clips(), "m", cache_path=None, encoder=self._encoder(),
+            fts_index=_Broken(), fts_recall=10, fts_weight=1.0,
+        )
+        assert ranked[0][0][0].clip_id == "1-0"
 
 
 class TestLoadAudioUnits:

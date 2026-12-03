@@ -6,8 +6,15 @@ import json
 import pytest
 
 from genvideo.audio.llm import LLMConfig
-from genvideo.clip_director import apply_pick, direct_texts, rerank_candidates
-from genvideo.utils.clip_utils import ClipInfo
+from genvideo.clip_director import (
+    apply_pick,
+    clip_facts,
+    describe_for_prompt,
+    direct_texts,
+    library_digest,
+    rerank_candidates,
+)
+from genvideo.utils.clip_utils import ClipInfo, TagDetail
 
 
 def _clip(clip_id, description="画面", duration=8.0, film="影片A"):
@@ -203,6 +210,174 @@ class TestRerankCandidates:
 # ---------------------------------------------------------------------------
 # 把模型选择挪到队首
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# 提示词载荷：描述按字段给额度、候选附库内事实、策略层看库容
+# ---------------------------------------------------------------------------
+
+def _rich_clip(clip_id="1-0", film="影片A", video_id=1):
+    return ClipInfo(
+        clip_id=clip_id,
+        video_path=f"/tmp/{film}.mp4",
+        start=0.0,
+        end=10.0,
+        duration=10.0,
+        video_id=video_id,
+        description=(
+            "场景：一片开阔的田野，远处有烟雾缭绕的村庄和低垂的云层\n"
+            "人物：无\n"
+            "动作：火焰在田野里缓慢蔓延，浓烟顺着风向飘散到很远的地方\n"
+            "叙事：一场无法控制的山火正在逼近村庄"
+        ),
+        content="b_roll",
+        video_name=film,
+        unit_id=1,
+        shot_type="dynamic",
+        pace="long_take",
+        source_audio="silence",
+        suggested_use="静音片段(可配音/字幕)",
+        text_score=0.012,
+        lower_text_score=0.004,
+        tag_details=(
+            TagDetail("全景", "景别"),
+            TagDetail("摇移", "运镜"),
+            TagDetail("夜晚", "光线"),
+            TagDetail("孤独", "情绪"),
+        ),
+    )
+
+
+class TestDescribeForPrompt:
+    def test_keeps_late_fields_within_budget(self):
+        """整体截断到 48 字会把「动作/叙事」砍掉，按字段给额度就不会"""
+        text = describe_for_prompt(_rich_clip())
+
+        assert text.startswith("场景：")
+        assert "动作：" in text and "叙事：" in text
+        assert "人物" not in text            # 「人物：无」被丢掉
+
+    def test_respects_per_field_limits(self):
+        config = {
+            "description_limits": {"场景": 5, "人物": 5, "动作": 5, "叙事": 5},
+            "description_fallback_limit": 20,
+        }
+        text = describe_for_prompt(_rich_clip(), config)
+        for part in text.split(" "):
+            name, _, value = part.partition("：")
+            assert len(value) <= 6, part   # 5 字 + 省略号
+
+    def test_plain_description_uses_fallback_limit(self):
+        clip = _clip("1-1", description="一匹马在雾中拉车的超长描述" * 5)
+        text = describe_for_prompt(clip, {"description_fallback_limit": 10})
+        assert len(text) <= 11
+
+
+class TestClipFacts:
+    def test_includes_core_facts(self):
+        facts = clip_facts(_rich_clip())
+
+        assert "类型:空镜/叙事画面" in facts
+        assert "静音片段(可配音/字幕)" in facts
+        assert "视频" not in facts
+        assert "镜头:动态镜头/长镜头" in facts
+        assert "景别:全景" in facts and "运镜:摇移" in facts
+        assert "光色:夜晚" in facts
+        assert "文字:0.01" in facts and "底部0.00" in facts
+        assert "源声:静音" in facts
+
+    def test_fields_whitelist(self):
+        facts = clip_facts(_rich_clip(), {"fields": ["text"]})
+        assert facts.startswith("文字:")
+        assert "类型" not in facts
+
+    def test_missing_values_do_not_produce_empty_slots(self):
+        clip = ClipInfo("1-2", "/v.mp4", 0.0, 5.0, 5.0, "画面")
+        assert clip_facts(clip) == ""
+
+
+class TestLibraryDigest:
+    def test_reports_inventory(self):
+        clips = [
+            _rich_clip("1-0", "影片A", 1),
+            _rich_clip("1-1", "影片A", 1),
+            _rich_clip("2-0", "影片B", 2),
+        ]
+        digest = library_digest(clips, {"library_digest": {"films": 2, "tags": 2}})
+
+        assert "可用切片 3 条" in digest and "2 部影片" in digest
+        assert "空镜/叙事画面" in digest
+        assert "影片A" in digest and "影片B" in digest
+        assert "全景" in digest
+
+    def test_empty_library(self):
+        assert library_digest([]) == ""
+
+
+class TestSectionsMaterial:
+    def test_material_passed_through(self):
+        reply = _reply(
+            {
+                "sections": [
+                    {"from": 1, "to": 1, "intent": "空镜", "material": "cinematic_broll"},
+                    {"from": 2, "to": 2, "intent": "新闻", "material": "news"},
+                ]
+            }
+        )
+        _, sections, _ = direct_texts(["一", "二"], "文稿", _config(), chat_fn=lambda *a: reply)
+
+        assert [section["material"] for section in sections] == ["cinematic_broll", "news"]
+
+    def test_invalid_material_becomes_unspecified(self):
+        reply = _reply({"sections": [{"from": 1, "to": 1, "intent": "空镜", "material": "科幻"}]})
+        _, sections, _ = direct_texts(["一"], "文稿", _config(), chat_fn=lambda *a: reply)
+
+        assert sections[0]["material"] == "unspecified"
+
+    def test_library_digest_injected_into_prompt(self):
+        captured = {}
+
+        def fake(messages, config):
+            captured["body"] = messages[1]["content"]
+            return _reply({"sections": []})
+
+        direct_texts(
+            ["一"], "文稿", _config(), chat_fn=fake,
+            library=[_rich_clip("1-0", "影片A")],
+        )
+        assert "素材库概况" in captured["body"]
+        assert "影片A" in captured["body"]
+
+
+class TestRerankPayload:
+    def test_candidate_line_carries_facts(self):
+        captured = {}
+
+        def fake(messages, config):
+            captured["body"] = messages[1]["content"]
+            return _reply({"picks": []})
+
+        rerank_candidates(["这段讲山火"], [[(_rich_clip(), 0.9)]], _config(), chat_fn=fake)
+        body = captured["body"]
+
+        assert "1-0" in body
+        assert "叙事：一场无法控制的山火" in body      # 描述按字段给额度，没被砍
+        assert "类型:空镜/叙事画面" in body
+        assert "文字:0.01" in body
+
+    def test_fields_config_controls_facts(self):
+        captured = {}
+
+        def fake(messages, config):
+            captured["body"] = messages[1]["content"]
+            return _reply({"picks": []})
+
+        rerank_candidates(
+            ["这段讲山火"], [[(_rich_clip(), 0.9)]], _config(), chat_fn=fake,
+            prompt_config={"fields": ["text"], "description_limits": {}},
+        )
+        assert "文字:0.01" in captured["body"]
+        assert "景别:" not in captured["body"]
+
 
 class TestApplyPick:
     def test_pick_moves_to_front(self):
