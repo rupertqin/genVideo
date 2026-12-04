@@ -34,6 +34,10 @@ TITLE_START_BRIGHTNESS = 0.8
 # 渐变在片头时长的这个比例处收敛（剩下的时间保持「清晰背景 + 标题、无字幕」，
 # 供直接截帧做封面）
 FOCUS_SETTLE = 0.75
+# 片尾终点的模糊混合比例：0.7 = 留三分清晰末帧 + 混七分全模糊画面（不是全糊）
+OUTRO_BLUR_MIX = 0.7
+# 片尾标题渐现的收敛点：进度到这里标题已全不透明，最后这点时间留给完整标题定格
+OUTRO_TITLE_SETTLE = 0.8
 
 
 def _load_title_font(options: dict, pixel_size: int) -> ImageFont.FreeTypeFont:
@@ -139,15 +143,19 @@ def render_outro_clip(
     fps: int = 30,
 ) -> Optional[str]:
     """
-    渲染片尾视频：**从清晰渐变到模糊，同时渐黑**（与片头的对焦相反）。
+    渲染片尾视频：**从清晰渐变到模糊 + 压暗，标题逐渐显现**（与片头的对焦相反）。
 
-    与片头共用同一套「模糊版 ↔ 清晰版」线性混合，而不是逐帧调 radius：
+    与片头共用同一套「清晰版 ↔ 模糊版」线性混合，而不是逐帧调 radius：
     高斯模糊的视觉强度是幂律的，逐帧递减会显得前段不动、末尾突然糊掉。
-    亮度用同一条进度曲线收尾，所以最后几帧既是全模糊也是全黑。
+    终点不是全黑：只混合 ``OUTRO_BLUR_MIX``（0.7）的模糊层，压暗到
+    ``background_dim``；标题按同一条进度曲线从透明渐到全不透明，最后停在
+    「模糊 + 压暗的画面 + 完整标题」，不再收成黑场。
 
     参数:
         size: 画布 (宽, 高)
-        options: duration（片尾时长）/ background_image（末帧）/ background_blur（终点模糊）
+        options: duration（片尾时长）/ background_image（末帧）/ background_blur（终点模糊）/
+            background_dim（终点压暗）/ title（标题选项，含 text / font_path / font_size /
+            color / max_width_ratio）
         path: 输出 mp4
         fps: 帧率
 
@@ -169,6 +177,15 @@ def render_outro_clip(
     blurred = base.filter(ImageFilter.GaussianBlur(start_blur)) if start_blur > 0 else base
     base_pixels = np.asarray(base, dtype=np.float32)
     blur_pixels = np.asarray(blurred, dtype=np.float32)
+    # 终点的压暗强度：与片头背景同档（generate 传 title.background_dim），0 = 不压暗
+    dim = max(0.0, min(1.0, float(options.get("background_dim") or 0.0)))
+    # 片尾标题：白字叠在压暗后的画面上，透明度随时间上升
+    title_options = options.get("title") or {}
+    title_text = str(title_options.get("text") or "").strip()
+    title_layer = (
+        _title_layer(title_text, (width, height), title_options) if title_text else None
+    )
+    title_alpha = title_layer.getchannel("A") if title_layer is not None else None
 
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
@@ -187,12 +204,26 @@ def render_outro_clip(
     try:
         for index in range(frames):
             progress = index / float(frames - 1)
-            # 前 70% 完成失焦，后 70% 完成变黑（两段重叠，不会「糊完再黑」）
-            focus = min(1.0, progress / 0.7)
-            gain = 1.0 - max(0.0, (progress - 0.3) / 0.7)
+            # 前 70% 完成失焦，只混到 OUTRO_BLUR_MIX（留一部分清晰底，不是全糊）
+            focus = min(1.0, progress / 0.7) * OUTRO_BLUR_MIX
             pixels = base_pixels + (blur_pixels - base_pixels) * focus
-            pixels = pixels * max(0.0, gain)
+            # 后 70% 完成压暗，终点是 background_dim（0.25 = 仍看得见画面，不全黑）
+            dim_progress = min(1.0, max(0.0, (progress - 0.3) / 0.7))
+            if dim > 0:
+                pixels = pixels * (1.0 - dim * dim_progress)
             frame = Image.fromarray(np.clip(pixels, 0, 255).astype(np.uint8))
+            if title_layer is not None:
+                # 标题从透明渐到全不透明，在 OUTRO_TITLE_SETTLE 处收敛后保持完整
+                opacity = (
+                    min(1.0, progress / OUTRO_TITLE_SETTLE)
+                    if OUTRO_TITLE_SETTLE > 0 else 1.0
+                )
+                if opacity > 0:
+                    mask = (
+                        title_alpha if opacity >= 1.0
+                        else title_alpha.point(lambda value: int(value * opacity + 0.5))
+                    )
+                    frame.paste(title_layer, (0, 0), mask)
             process.stdin.write(frame.tobytes())
         process.stdin.close()
     except Exception:

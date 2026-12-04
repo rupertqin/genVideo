@@ -742,7 +742,7 @@ def _build_filter_complex(
             cur = label
         last_label = cur
 
-    # 片尾画面由 render_outro_clip 渲染成独立片段接在最后（失焦 + 渐黑），
+    # 片尾画面由 render_outro_clip 渲染成独立片段接在最后（失焦 + 压暗 + 标题渐现），
     # 这里不再加 tpad/fade：ffmpeg 的 gblur 不接受时间变量，做不出连续对焦。
     tail = ""
 

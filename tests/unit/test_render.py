@@ -487,7 +487,7 @@ class TestAudioPlanCommand:
         assert "enable='between" not in filters
 
 class TestOutroFreeze:
-    """片尾画面由 render_outro_clip 渲染成独立片段（失焦 + 渐黑），ffmpeg 侧不再做 tpad/fade"""
+    """片尾画面由 render_outro_clip 渲染成独立片段（失焦 + 压暗 + 标题渐现），ffmpeg 侧不再做 tpad/fade"""
 
     @staticmethod
     def _build(ass_path=None, **kwargs):

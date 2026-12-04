@@ -1503,12 +1503,16 @@ def create_slideshow(media_items, audio_path, output_path,
             render_points = body_points_out
             render_transitions = body_transitions
 
-        # ---- 片尾：从最后一镜的末帧出发，失焦 + 渐黑（与片头的对焦对称）----
+        # ---- 片尾：从最后一镜的末帧出发，失焦 + 压暗 + 标题渐现（与片头的对焦对称）----
         # 不放在 ffmpeg 滤镜里做：ffmpeg 的 gblur 不接受时间变量，做不出连续对焦。
         outro_fade = float((outro_options or {}).get("fade") or 0.0)
         if outro_fade > 0 and media_items:
             last_frame = grab_last_frame(media_items[-1].path)
             if last_frame is not None:
+                # 片尾标题与片头同一份文案/字体；title.enabled=false 时只失焦压暗、不出标题
+                outro_title = dict(title_options or {})
+                if not outro_title.get("enabled"):
+                    outro_title["text"] = ""
                 try:
                     outro_dir = tempfile.mkdtemp(prefix="genvideo-outro-")
                     outro_path = render_outro_clip(
@@ -1517,9 +1521,12 @@ def create_slideshow(media_items, audio_path, output_path,
                             "duration": outro_fade,
                             "background_image": last_frame,
                             "background_blur": float(
-                                (title_options or {}).get("background_blur") or 0.0
+                                outro_title.get("background_blur") or 0.0
                             ),
-                            "background_dim": 0.0,
+                            "background_dim": float(
+                                outro_title.get("background_dim") or 0.0
+                            ),
+                            "title": outro_title,
                         },
                         os.path.join(outro_dir, "outro.mp4"),
                         fps=fps,
@@ -1535,7 +1542,7 @@ def create_slideshow(media_items, audio_path, output_path,
                     render_transitions = list(render_transitions or []) + [0.0]
                     outro_options = dict(outro_options or {})
                     outro_options["extra"] = outro_fade
-                    print(f"片尾: {outro_fade:.1f}s 失焦 + 渐黑")
+                    print(f"片尾: {outro_fade:.1f}s 失焦 + 压暗 + 标题渐现")
 
         print(f"[计时] 切片截取: {time.time() - _t_clip:.1f}s")
 

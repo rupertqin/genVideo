@@ -264,7 +264,7 @@ class TestRenderTitleClip:
         assert grab_frame(str(target), at=0.65) is not None
 
 class TestRenderOutroClip:
-    """片尾：从清晰渐变到模糊，同时渐黑（与片头的对焦相反）"""
+    """片尾：从清晰渐变到「70% 模糊 + 压暗 25%」，标题逐渐显现（不再收成黑场）"""
 
     @staticmethod
     def _background():
@@ -274,11 +274,19 @@ class TestRenderOutroClip:
             draw.rectangle([0, y, 240, y + 2], fill=(200, 200, 200))
         return image
 
-    def _options(self, duration=0.8):
+    def _options(self, duration=0.8, title="标题"):
         return {
             "duration": duration,
             "background_blur": 24,
+            "background_dim": 0.25,
             "background_image": self._background(),
+            "title": {
+                "text": title,
+                "font_path": None,
+                "font_size": 0.09,
+                "color": (255, 255, 255, 255),
+                "max_width_ratio": 0.86,
+            },
         }
 
     def test_no_image_returns_none(self, tmp_path):
@@ -292,9 +300,7 @@ class TestRenderOutroClip:
         target = tmp_path / "o.mp4"
         assert render_outro_clip((240, 400), self._options(0.0), str(target)) is None
 
-    def test_blurs_and_darkens(self, tmp_path):
-        import numpy as np
-
+    def test_blurs_and_dims_without_going_black(self, tmp_path):
         target = tmp_path / "o.mp4"
         path = render_outro_clip((240, 400), self._options(0.8), str(target), fps=20)
         assert path == str(target)
@@ -311,4 +317,20 @@ class TestRenderOutroClip:
         last_lum, last_sharp = stats(grab_frame(str(target), at=0.7))
         assert first_sharp > 100, "首帧还应该是清晰的"
         assert last_sharp < first_sharp * 0.5, "片尾应该越来越糊"
-        assert last_lum < first_lum * 0.5, "片尾应该越来越黑"
+        # 终点只压暗 25%，不是全黑：亮度落在首帧的 55%~95% 之间
+        assert last_lum > first_lum * 0.55, "片尾不该收成黑场"
+        assert last_lum < first_lum * 0.95, "片尾应该比首帧暗"
+
+    def test_title_fades_in(self, tmp_path):
+        """标题逐渐显现：首帧没有标题，末帧出现白色标题"""
+        target = tmp_path / "o.mp4"
+        render_outro_clip((240, 400), self._options(0.8), str(target), fps=20)
+
+        def brightest(image):
+            return float(np.asarray(image.convert("L"), dtype=np.float32).max())
+
+        first = grab_frame(str(target), at=0.0)
+        last = grab_frame(str(target), at=0.7)
+        assert first is not None and last is not None
+        assert brightest(first) < 220, "首帧不该有标题"
+        assert brightest(last) >= 240, "末帧应该出现白色标题"
